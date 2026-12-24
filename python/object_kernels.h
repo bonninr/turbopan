@@ -1,0 +1,273 @@
+// Bindings for the strings.h kernels over numpy object arrays.
+//
+// Worker threads read str objects, and take() adjusts reference counts, while
+// the calling thread keeps the GIL: no other Python code can run meanwhile.
+#pragma once
+
+#include <Python.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <vector>
+
+#include "turbopan/algo.h"
+#include "turbopan/parallel.h"
+#include "turbopan/strings.h"
+#include "numpy_kernels.h"
+
+namespace turbopan_py {
+
+using turbopan::algo::StrMatch;
+using turbopan::algo::StrRef;
+
+inline PyObject*& na_object() {  // pandas.NA, set once at import
+  static PyObject* na = nullptr;
+  return na;
+}
+
+inline bool resolve_object(const void* object, StrRef* out) {
+  auto* o = static_cast<PyObject*>(const_cast<void*>(object));
+  if (o && PyUnicode_Check(o)) {
+#if PY_VERSION_HEX < 0x030C0000
+    if (!PyUnicode_IS_READY(o)) return false;
+#endif
+    *out = StrRef{PyUnicode_DATA(o), static_cast<std::int64_t>(PyUnicode_GET_LENGTH(o)),
+                  static_cast<std::int64_t>(PyUnicode_KIND(o))};
+    return true;
+  }
+  *out = StrRef{};
+  return !o || o == Py_None || o == na_object() || (PyFloat_Check(o) && PyFloat_AS_DOUBLE(o) != PyFloat_AS_DOUBLE(o));
+}
+
+inline const void* const* object_data(const py::array& a, const char* what) {
+#ifdef Py_GIL_DISABLED
+  throw py::type_error(std::string(what) + ": not available without the GIL");
+#endif
+  require_contiguous(a, what);
+  if (a.ndim() != 1 || a.dtype().kind() != 'O') throw py::type_error(std::string(what) + ": expected a 1-D object array");
+  return static_cast<const void* const*>(a.data());
+}
+
+// (codes, first row of each group), or None when a value is neither a string
+// nor missing. With `other`, its rows follow those of `values`.
+inline py::object factorize_objects(const py::array& values, bool sort, const py::object& other) {
+  const void* const* data = object_data(values, "factorize_objects");
+  std::int64_t n = values.size();
+  std::vector<const void*> both;
+  if (!other.is_none()) {
+    const auto second = py::cast<py::array>(other);
+    const void* const* tail = object_data(second, "factorize_objects");
+    both.reserve(static_cast<std::size_t>(n + second.size()));
+    both.assign(data, data + n);
+    both.insert(both.end(), tail, tail + second.size());
+    data = both.data();
+    n = static_cast<std::int64_t>(both.size());
+  }
+  Buffer codes = output_buffer(n, 8), first;
+  const std::int64_t groups =
+      algo::factorize_strings(data, n, resolve_object, sort, static_cast<std::int64_t*>(codes.data()), first);
+  if (groups < 0) return py::none();
+  return py::make_tuple(buffer_to_numpy(std::move(codes), py::dtype::of<std::int64_t>(), {n}),
+                        buffer_to_numpy(std::move(first), py::dtype::of<std::int64_t>(), {groups}));
+}
+
+// (build codes, probe codes, build strings are distinct, probe rows without a
+// match) for a join on strings, or None when a value is neither a string nor
+// missing. A probe row without a match has code -1.
+inline py::object match_string_keys(const py::array& build, const py::array& probe) {
+  const void* const* b = object_data(build, "match_string_keys");
+  const void* const* p = object_data(probe, "match_string_keys");
+  const std::int64_t nb = build.size(), np = probe.size();
+  Buffer bc = output_buffer(nb, 8), pc = output_buffer(np, 8);
+  bool distinct = false;
+  std::int64_t unmatched = 0;
+  if (nb == 0 || !algo::match_string_keys(b, nb, p, np, resolve_object, static_cast<std::int64_t*>(bc.data()),
+                                          static_cast<std::int64_t*>(pc.data()), &distinct, &unmatched))
+    return py::none();
+  return py::make_tuple(buffer_to_numpy(std::move(bc), py::dtype::of<std::int64_t>(), {nb}),
+                        buffer_to_numpy(std::move(pc), py::dtype::of<std::int64_t>(), {np}), distinct, unmatched);
+}
+
+inline py::object argsort_objects(const py::array& values, bool ascending, bool na_last) {
+  const void* const* data = object_data(values, "argsort_objects");
+  const std::int64_t n = values.size();
+  Buffer out = output_buffer(n, 8);
+  if (!algo::argsort_strings(data, n, resolve_object, ascending, na_last, static_cast<std::int64_t*>(out.data())))
+    return py::none();
+  return buffer_to_numpy(std::move(out), py::dtype::of<std::int64_t>(), {n});
+}
+
+inline double repeated_share(const py::array& values) {
+  return algo::repeated_share(object_data(values, "repeated_share"), values.size());
+}
+
+// (lengths, number missing), or None.
+inline py::object str_len(const py::array& values) {
+  const void* const* data = object_data(values, "str_len");
+  const std::int64_t n = values.size();
+  Buffer out = output_buffer(n, 8);
+  std::int64_t missing = 0;
+  if (!algo::string_lengths(data, n, resolve_object, static_cast<std::int64_t*>(out.data()), &missing))
+    return py::none();
+  return py::make_tuple(buffer_to_numpy(std::move(out), py::dtype::of<std::int64_t>(), {n}), missing);
+}
+
+inline py::object str_isna(const py::array& values) {
+  const void* const* data = object_data(values, "str_isna");
+  const std::int64_t n = values.size();
+  Buffer out = output_buffer(n, 1);
+  if (!algo::missing_strings(data, n, resolve_object, static_cast<std::uint8_t*>(out.data()))) return py::none();
+  return buffer_to_numpy(std::move(out), py::dtype::of<bool>(), {n});
+}
+
+inline py::object str_match(const py::array& values, int op, const py::str& needle, bool missing) {
+  const void* const* data = object_data(values, "str_match");
+  if (op < 0 || op > 3) throw py::value_error("str_match: unknown op");
+  StrRef ref;
+  if (!resolve_object(needle.ptr(), &ref)) return py::none();
+  const std::int64_t n = values.size();
+  Buffer out = output_buffer(n, 1);
+  if (!algo::match_strings(static_cast<StrMatch>(op), data, n, resolve_object, ref, missing ? 1 : 0,
+                           static_cast<std::uint8_t*>(out.data())))
+    return py::none();
+  return buffer_to_numpy(std::move(out), py::dtype::of<bool>(), {n});
+}
+
+inline py::object str_equal(const py::array& a, const py::array& b, bool missing) {
+  const void* const* pa = object_data(a, "str_equal");
+  const void* const* pb = object_data(b, "str_equal");
+  const std::int64_t n = a.size();
+  if (b.size() != n) throw py::value_error("str_equal: length mismatch");
+  Buffer out = output_buffer(n, 1);
+  if (!algo::equal_strings(pa, pb, n, resolve_object, missing ? 1 : 0, static_cast<std::uint8_t*>(out.data())))
+    return py::none();
+  return buffer_to_numpy(std::move(out), py::dtype::of<bool>(), {n});
+}
+
+// Adds references from several threads. Counts gather per object first, so
+// that a popular object does not bounce between cores.
+class RefAdder {
+ public:
+  ~RefAdder() {
+    for (Entry& e : cache_) flush(e);
+  }
+  void add(PyObject* o) {
+    if (!o) return;
+    Entry& e = cache_[(reinterpret_cast<std::uintptr_t>(o) >> 4) & (kSize - 1)];
+    if (e.object != o) {
+      flush(e);
+      e.object = o;
+    }
+    ++e.count;
+  }
+
+ private:
+  static constexpr std::size_t kSize = 256;
+  struct Entry {
+    PyObject* object = nullptr;
+    std::int64_t count = 0;
+  };
+  static void flush(Entry& e) {
+    if (e.count == 0) return;
+#ifndef Py_GIL_DISABLED
+#if PY_VERSION_HEX >= 0x030C0000
+    if (!_Py_IsImmortal(e.object))
+#endif
+    {
+      using Count = decltype(e.object->ob_refcnt);
+      std::atomic_ref<Count>(e.object->ob_refcnt).fetch_add(static_cast<Count>(e.count), std::memory_order_relaxed);
+    }
+#endif
+    e.count = 0;
+  }
+  Entry cache_[kSize];
+};
+
+// Takes along the last axis of a 1-D or 2-D object array; -1 gives `fill`
+// when allow_fill is set. Returns (status, result) like take().
+inline py::tuple take_objects(const py::array& src, const Int64Array& idx, const py::object& fill, bool allow_fill) {
+#ifdef Py_GIL_DISABLED
+  throw py::type_error("take_objects: not available without the GIL");
+#endif
+  require_contiguous(src, "take_objects");
+  if (src.dtype().kind() != 'O') throw py::type_error("take_objects: expected an object array");
+  if (src.ndim() < 1 || src.ndim() > 2 || idx.ndim() != 1) throw py::value_error("take_objects: unsupported shape");
+  const std::int64_t rows = src.ndim() == 2 ? src.shape(0) : 1;
+  const std::int64_t n_src = src.shape(src.ndim() - 1), n = idx.size();
+  std::vector<py::ssize_t> shape;
+  if (src.ndim() == 2) shape.push_back(rows);
+  shape.push_back(n);
+  py::array result(src.dtype(), shape);  // numpy owns the references
+  const std::int64_t total = rows * n;
+  auto** out = static_cast<PyObject**>(result.mutable_data());
+  // numpy hands out NULL slots; overwriting anything else would leak it.
+  if (total > 0 && out[0] != nullptr) return py::make_tuple(2, result);
+
+  PyObject* fill_ptr = fill.ptr();
+  const auto status = algo::take(src.data(), sizeof(PyObject*), rows, n_src, idx.data(), n, allow_fill, &fill_ptr, out);
+  if (status == algo::TakeStatus::OutOfBounds) {
+    std::memset(static_cast<void*>(out), 0, static_cast<std::size_t>(total) * sizeof(PyObject*));
+  } else {
+    turbopan::parallel_for(total, 1 << 14, [&](std::int64_t lo, std::int64_t hi) {
+      RefAdder refs;
+      for (std::int64_t i = lo; i < hi; ++i) refs.add(out[i]);
+    });
+  }
+  return py::make_tuple(static_cast<int>(status), result);
+}
+
+// Keeps the masked positions along the last axis of a 1-D or 2-D object
+// array; None if it cannot.
+inline py::object filter_objects(const py::array& src, const py::array& mask) {
+#ifdef Py_GIL_DISABLED
+  return py::none();
+#endif
+  require_contiguous(src, "filter_objects");
+  require_contiguous(mask, "filter_objects");
+  if (src.dtype().kind() != 'O' || src.ndim() < 1 || src.ndim() > 2)
+    throw py::type_error("filter_objects: expected a 1-D or 2-D object array");
+  if (mask.dtype().kind() != 'b' || mask.ndim() != 1) throw py::type_error("filter_objects: expected a 1-D bool mask");
+  const std::int64_t rows = src.ndim() == 2 ? src.shape(0) : 1, n = src.shape(src.ndim() - 1);
+  if (n != mask.size()) throw py::value_error("filter_objects: length mismatch");
+  if (rows == 0 || n == 0) return py::none();
+  py::array result;
+  const auto allocate = [&](std::int64_t items) -> void* {
+    std::vector<py::ssize_t> shape;
+    if (src.ndim() == 2) shape.push_back(rows);
+    shape.push_back(items / rows);
+    result = py::array(src.dtype(), shape);  // numpy owns the references
+    auto** out = static_cast<PyObject**>(result.mutable_data());
+    // numpy hands out NULL slots; overwriting anything else would leak it.
+    return items > 0 && out[0] != nullptr ? nullptr : out;
+  };
+  const auto make_visitor = []() -> algo::Filter8Visitor {
+    return [refs = std::make_shared<RefAdder>()](const std::int64_t* kept, std::int64_t count) {
+      for (std::int64_t i = 0; i < count; ++i) refs->add(reinterpret_cast<PyObject*>(kept[i]));
+    };
+  };
+  const auto* m = static_cast<const std::uint8_t*>(mask.data());
+  // The GIL stays held: other threads count references without atomics.
+  if (algo::filter8(src.data(), m, rows, n, allocate, make_visitor) < 0) return py::none();
+  return result;
+}
+
+inline void bind_object_kernels(py::module_& m) {
+  m.def("filter_objects", &filter_objects, py::arg("values"), py::arg("mask"));
+  m.def("set_na", [](const py::object& na) { na_object() = py::object(na).release().ptr(); });
+  m.def("factorize_objects", &factorize_objects, py::arg("values"), py::arg("sort") = false,
+        py::arg("other") = py::none());
+  m.def("match_string_keys", &match_string_keys, py::arg("build"), py::arg("probe"));
+  m.def("argsort_objects", &argsort_objects, py::arg("values"), py::arg("ascending") = true, py::arg("na_last") = true);
+  m.def("repeated_share", &repeated_share, py::arg("values"));
+  m.def("str_len", &str_len, py::arg("values"));
+  m.def("str_isna", &str_isna, py::arg("values"));
+  m.def("str_match", &str_match, py::arg("values"), py::arg("op"), py::arg("needle"), py::arg("missing") = false);
+  m.def("str_equal", &str_equal, py::arg("a"), py::arg("b"), py::arg("missing") = false);
+  m.def("take_objects", &take_objects, py::arg("src"), py::arg("indices"), py::arg("fill") = py::none(),
+        py::arg("allow_fill") = false);
+}
+
+}  // namespace turbopan_py

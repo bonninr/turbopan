@@ -1,0 +1,28 @@
+[build-system]
+requires = ["scikit-build-core>=0.10", "pybind11>=3.0"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "turbopan"
+version = "0.1.0"
+description = "Runs pandas on all cores, with the same results"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["pandas>=3.1,<3.2", "numpy>=1.26"]
+
+[tool.scikit-build]
+wheel.packages = ["python/turbopan"]
+
+# The C++ runtime goes into the module: nothing to install next to it.
+[tool.scikit-build.cmake.define]
+CMAKE_MSVC_RUNTIME_LIBRARY = "MultiThreaded"
+TURBOPAN_TESTS = "OFF"
+
+[tool.cibuildwheel]
+skip = ["cp3??t-*", "*-musllinux_*"]
+build-verbosity = 1
+test-command = "python {project}/tests/run_all.py"
+test-environment = { PYTHONUTF8 = "1" }
+
+[tool.cibuildwheel.macos]
+environment = { MACOSX_DEPLOYMENT_TARGET = "11.0" }

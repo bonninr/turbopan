@@ -1,0 +1,81 @@
+// Which loops this processor can run.
+#include <cstdlib>
+#include <cstring>
+
+#include "turbopan/simd.h"
+
+#if defined(TURBOPAN_X86) && defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
+
+namespace turbopan::simd {
+
+extern const Loops kBasic;
+#if defined(TURBOPAN_X86)
+extern const Loops kAvx2, kAvx512;
+#endif
+
+namespace {
+
+#if defined(TURBOPAN_X86)
+#if defined(_MSC_VER) && !defined(__clang__)
+struct Has {
+  bool avx2 = false, avx512 = false;
+  Has() {
+    int r[4];  // eax, ebx, ecx, edx
+    __cpuid(r, 0);
+    if (r[0] < 7) return;
+    __cpuid(r, 1);
+    if (!(r[2] >> 27 & 1)) return;  // the system does not say which registers it saves
+    const unsigned long long saved = _xgetbv(0);
+    __cpuidex(r, 7, 0);
+    const auto b = static_cast<unsigned>(r[1]);
+    constexpr unsigned kF = 1u << 16, kDq = 1u << 17, kBw = 1u << 30, kVl = 1u << 31;
+    avx2 = (saved & 0x06) == 0x06 && b >> 5 & 1;
+    avx512 = avx2 && (saved & 0xE6) == 0xE6 && (b & (kF | kDq | kBw | kVl)) == (kF | kDq | kBw | kVl);
+  }
+};
+#else
+struct Has {
+  bool avx2, avx512;
+  Has() {
+    __builtin_cpu_init();
+    avx2 = __builtin_cpu_supports("avx2");
+    avx512 = avx2 && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq") &&
+             __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl");
+  }
+};
+#endif
+#endif
+
+const Loops& best() {
+#if defined(TURBOPAN_X86)
+  static const Has has;
+  if (has.avx512) return kAvx512;
+  if (has.avx2) return kAvx2;
+#endif
+  return kBasic;
+}
+
+}  // namespace
+
+const Loops* loops_named(const char* name) {
+  if (!std::strcmp(name, "basic")) return &kBasic;
+#if defined(TURBOPAN_X86)
+  static const Has has;
+  if (!std::strcmp(name, "avx2") && has.avx2) return &kAvx2;
+  if (!std::strcmp(name, "avx512") && has.avx512) return &kAvx512;
+#endif
+  return nullptr;
+}
+
+const Loops& loops() {
+  static const Loops& chosen = [&]() -> const Loops& {
+    const char* wish = std::getenv("TURBOPAN_SIMD");
+    const Loops* found = wish ? loops_named(wish) : nullptr;
+    return found ? *found : best();
+  }();
+  return chosen;
+}
+
+}  // namespace turbopan::simd

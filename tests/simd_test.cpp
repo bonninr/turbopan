@@ -1,0 +1,134 @@
+// Every version of the loops against plain C++, bit for bit.
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <random>
+#include <vector>
+
+#include "check.h"
+#include "turbopan/simd.h"
+
+using namespace turbopan::simd;
+using i64 = std::int64_t;
+
+namespace {
+
+const i64 kSizes[] = {0, 1, 7, 8, 9, 31, 32, 33, 64, 100, 1000, 1027, (1 << 20) + 13};
+
+template <class T>
+bool same(const std::vector<T>& x, const std::vector<T>& y) {
+  return x.empty() || !std::memcmp(x.data(), y.data(), x.size() * sizeof(T));
+}
+
+template <class T>
+std::vector<T> numbers(i64 n, unsigned seed) {
+  std::mt19937_64 random(seed);
+  std::vector<T> v(static_cast<std::size_t>(n));
+  constexpr double kNan = std::numeric_limits<double>::quiet_NaN(), kInf = std::numeric_limits<double>::infinity();
+  for (T& x : v) {
+    const auto r = random();
+    if constexpr (std::is_same_v<T, double>) {
+      const double odd[] = {kNan, kInf, -kInf, 0.0, -0.0};
+      x = r % 16 < 5 ? odd[r % 16] : r % 16 < 9 ? 1.0 : static_cast<double>(static_cast<i64>(r)) * 1e-9;
+    } else {
+      x = r % 4 == 0 ? static_cast<T>(r % 3) : static_cast<T>(r);
+    }
+  }
+  return v;
+}
+
+double calc(int op, double x, double y) { return op == 0 ? x + y : op == 1 ? x - y : op == 2 ? x * y : x / y; }
+i64 calc(int op, i64 x, i64 y) {
+  const auto a = static_cast<std::uint64_t>(x), b = static_cast<std::uint64_t>(y);
+  return static_cast<i64>(op == 0 ? a + b : op == 1 ? a - b : a * b);
+}
+template <class T>
+bool holds(int op, T x, T y) {
+  return op == 4 ? x == y : op == 5 ? x != y : op == 6 ? x < y : op == 7 ? x <= y : op == 8 ? x > y : x >= y;
+}
+
+template <class T>
+void check_binary(const Binary* table) {
+  for (const i64 n : kSizes) {
+    const auto a = numbers<T>(n + 1, 1), b = numbers<T>(n + 1, 2);
+    for (int op = 0; op < kOps; ++op) {
+      if (!table[op]) continue;
+      for (const std::size_t shift : {0, 1}) {  // also off the cache line
+        const T *x = a.data() + shift, *y = b.data() + 1 - shift;
+        if (compares(op)) {
+          std::vector<std::uint8_t> got(static_cast<std::size_t>(n) + 1, 9), want = got;
+          for (i64 i = 0; i < n; ++i) want[static_cast<std::size_t>(i)] = holds(op, x[i], y[i]);
+          table[op](x, y, got.data(), n);
+          CHECK(same(got, want));
+        } else {
+          std::vector<T> got(static_cast<std::size_t>(n) + 2, T(9)), want = got;
+          for (i64 i = 0; i < n; ++i) want[static_cast<std::size_t>(i) + shift] = calc(op, x[i], y[i]);
+          table[op](x, y, got.data() + shift, n);
+          if constexpr (std::is_same_v<T, double>) {  // the sign of a NaN is open
+            for (auto* v : {&got, &want})
+              for (T& i : *v)
+                if (i != i) i = std::numeric_limits<double>::quiet_NaN();
+          }
+          CHECK(same(got, want));
+        }
+      }
+    }
+  }
+}
+
+void check(const char* name) {
+  const Loops* l = loops_named(name);
+  if (!l) {
+    std::cout << "        " << name << " is not available here\n";
+    return;
+  }
+  const Loops& basic = *loops_named("basic");
+  check_binary<double>(l->f64);
+  check_binary<i64>(l->i64);
+  for (const i64 n : kSizes) {
+    std::vector<double> v = numbers<double>(n, 3), w = numbers<double>(n, 4);
+    std::vector<double> got(v.size()), want(v.size());
+    for (double& x : v) x = std::fabs(x);
+    l->sqrt(v.data(), got.data(), n);
+    for (std::size_t i = 0; i < v.size(); ++i) want[i] = std::sqrt(v[i]);
+    CHECK(same(got, want));
+    std::vector<float> f(v.begin(), v.end());
+    std::vector<std::uint8_t> nans(v.size()), nans_want(v.size());
+    l->isnan32(f.data(), nans.data(), n);
+    for (std::size_t i = 0; i < f.size(); ++i) nans_want[i] = f[i] != f[i];
+    CHECK(same(nans, nans_want));
+    for (auto* x : {&v, &w})
+      for (double& i : *x)
+        if (!std::isfinite(i)) i = 0.1;
+    // The same sum on every processor.
+    CHECK_EQ(l->sum(v.data(), n), basic.sum(v.data(), n));
+    CHECK_EQ(l->dot(v.data(), w.data(), n), basic.dot(v.data(), w.data(), n));
+    double total = 0, size = 0, lo = std::numeric_limits<double>::infinity(), hi = -lo;
+    for (const double x : w) total += x, size += std::fabs(x), lo = std::fmin(lo, x), hi = std::fmax(hi, x);
+    CHECK(std::fabs(l->sum(w.data(), n) - total) <= 1e-12 * size);
+    CHECK_EQ(l->min(w.data(), n), lo);
+    CHECK_EQ(l->max(w.data(), n), hi);
+    for (const unsigned part : {0u, 1u, 50u, 99u, 100u}) {
+      std::mt19937 random(part);
+      std::vector<std::uint8_t> pick(v.size());
+      std::vector<double> kept(v.size()), kept_want;
+      for (std::size_t i = 0; i < v.size(); ++i) {
+        pick[i] = random() % 100 < part ? static_cast<std::uint8_t>(1 + random() % 255) : 0;
+        if (pick[i]) kept_want.push_back(w[i]);
+      }
+      const i64 count = l->keep(w.data(), pick.data(), n, kept.data());
+      CHECK_EQ(count, static_cast<i64>(kept_want.size()));
+      kept.resize(kept_want.size());
+      CHECK(same(kept, kept_want));
+    }
+  }
+}
+
+}  // namespace
+
+TEST(basic) { check("basic"); }
+TEST(avx2) { check("avx2"); }
+TEST(avx512) { check("avx512"); }
+TEST(in_use) { CHECK(loops_named(loops().name) == &loops()); }
+
+int main() { return test::run_all(); }

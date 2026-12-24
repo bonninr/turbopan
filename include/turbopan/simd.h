@@ -1,0 +1,42 @@
+// Loops over whole blocks of 8-byte numbers, compiled once per instruction
+// set; the best one this processor has is picked at the first call.
+//
+// Every version adds up in the same order (eight running sums), so a result
+// does not depend on the processor.
+#pragma once
+
+#include <cstdint>
+
+namespace turbopan::simd {
+
+// Comparisons, from Eq on, write one byte (0 or 1) per item.
+enum class Op { Add, Sub, Mul, Div, Eq, Ne, Lt, Le, Gt, Ge };
+inline constexpr int kOps = 10;
+constexpr bool compares(int op) { return op >= static_cast<int>(Op::Eq); }
+
+// out[i] = a[i] op b[i]
+using Binary = void (*)(const void* a, const void* b, void* out, std::int64_t n);
+
+struct Loops {
+  const char* name;
+  Binary f64[kOps];
+  Binary i64[kOps];  // Div is null: pandas divides integers as floats
+  double (*sum)(const double* v, std::int64_t n);
+  double (*dot)(const double* a, const double* b, std::int64_t n);
+  // For numbers without NaN; +inf and -inf when n is 0.
+  double (*min)(const double* v, std::int64_t n);
+  double (*max)(const double* v, std::int64_t n);
+  void (*sqrt)(const double* v, double* out, std::int64_t n);
+  void (*isnan32)(const float* v, std::uint8_t* out, std::int64_t n);
+  // Copies the 8-byte items whose byte in `pick` is not 0 and returns how
+  // many. `out` needs room for all n.
+  std::int64_t (*keep)(const void* v, const std::uint8_t* pick, std::int64_t n, void* out);
+};
+
+// Those in use. TURBOPAN_SIMD=basic, avx2 or avx512 asks for a lower one.
+const Loops& loops();
+
+// Those of one name, or null if the processor or the build lacks them.
+const Loops* loops_named(const char* name);
+
+}  // namespace turbopan::simd
