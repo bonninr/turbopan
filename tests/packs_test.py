@@ -291,6 +291,69 @@ def dates():
     del held
 
 
+def small_frame():
+    d = frame()
+    d["g"] = d["big"] % 37
+    return d
+
+
+def selective():
+    """Filters that keep few rows: made at once, and no hold on the source."""
+    d, p = small_frame(), small_frame()
+    for share in (0.04, 0.01, 0.0005, 0.0):
+        for _ in range(3):
+            f = lambda x, s=share: x[x["a"] < s]
+            got = f(d)
+            assert type(got._mgr) is not fast_numbers.LazyBlockManager
+            check(f"selective {share}", got, f(p))
+            check(f"selective group {share}", f(d).groupby("g")["many"].max(), f(p).groupby("g")["many"].max())
+    got = d[d["a"] < 0.01]
+    d.loc[:, "price"] = -1.0
+    check("selective, source written", got, p[p["a"] < 0.01])
+    named = small_frame().set_index("many")
+    check("selective, named index", named[named["a"] < 0.01], p.set_index("many")[lambda x: x["a"] < 0.01])
+
+
+def grouped():
+    """Groups of a whole frame, changed between groupby() and the result."""
+    changes = {
+        "nothing": lambda d: None,
+        "loc": lambda d: d.loc.__setitem__((slice(0, 99), "many"), -7),
+        "loc key": lambda d: d.loc.__setitem__((slice(0, 99), "g"), 3),
+        "column": lambda d: d.__setitem__("many", d["price"] * 2),
+        "key": lambda d: d.__setitem__("g", np.arange(N) % 5),
+        "new column": lambda d: d.__setitem__("new", 1.5),
+        "deleted": lambda d: d.__delitem__("b"),
+    }
+    for how in ("sum", "max", "min", "first", "last", "mean", "std", "size", "count"):
+        for select in ("many", ["many", "big"], ["price"] if how in ("max", "min") else ["many"]):
+            for name, change in changes.items():
+                found = []
+                for d in (small_frame(), small_frame()):
+                    first = not found
+                    if first:
+                        for _ in range(2):
+                            d.groupby("g")[select].max()
+                    else:
+                        tp.uninstall()
+                    try:
+                        g = d.groupby("g")
+                        change(d)
+                        x = getattr(g[select], how)()
+                        found.append(x)
+                    finally:
+                        if not first:
+                            tp.install(strict=True, fast=True)
+                if how in ("mean", "std") or (how, name) == ("sum", "column"):  # sums in another order differ in the last bits
+                    got, want = found
+                    assert np.allclose(got.to_numpy(), want.to_numpy(), rtol=1e-14, atol=0), (how, select, name)
+                    found = [got * 0, want * 0]  # the rest of it
+                check(f"grouped {how} {select} {name}", *found)
+    d, p = small_frame(), small_frame()
+    d.columns.name = p.columns.name = "names"
+    check("grouped, named columns", d.groupby("g")[["many", "big"]].max(), p.groupby("g")[["many", "big"]].max())
+
+
 def uninstalled():
     d = packed()
     lazy = d[d["a"] > 0.4]["price"]
@@ -304,7 +367,7 @@ def uninstalled():
 
 if __name__ == "__main__":
     tp.install(strict=True, fast=True)
-    for test in (repeated, written, handed_out, own_array, unpickled, freed, used, merged, dates, uninstalled):
+    for test in (repeated, written, handed_out, own_array, unpickled, freed, used, merged, dates, selective, grouped, uninstalled):
         try:
             test()
         except Exception as e:  # noqa: BLE001 - go on with the others

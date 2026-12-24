@@ -269,13 +269,19 @@ def frame_reduce(self, op, name, *, axis=0, skipna=True, numeric_only=False, fil
 # Group by
 # ---------------------------------------------------------------------------
 def frame_groupby(self, by=None, level=None, *args, **kwargs):
-    if not _is_lazy(self) or type(by) is not str or level is not None or args:
+    if type(by) is not str or level is not None or args:
+        return NotImplemented
+    lazy = _is_lazy(self)
+    if not lazy and not fast_numbers.is_scanned(self._mgr):
         return NotImplemented
     if any(value is not True for value in kwargs.values()) or not _is_column(self, by):
         return NotImplemented
-    state = self._mgr._state
     at = self.columns.get_loc(by)
-    if state.blocks is not None or state.dtype(at) != _INT:
+    if lazy:
+        state = self._mgr._state
+        if state.blocks is not None or state.dtype(at) != _INT:
+            return NotImplemented
+    elif self._mgr.blocks[self._mgr.blknos[at]].dtype != _INT:
         return NotImplemented
     result = object.__new__(PendingFrameGroupBy)
     held = self._constructor_from_mgr(self._mgr.copy(deep=False), axes=None).__finalize__(self)
@@ -299,8 +305,14 @@ def _aggregation(how):
 def _aggregate(grouped, how):
     frame, by, selection = grouped._frame, grouped._by, grouped.__dict__.get("_selection")
     manager = frame._mgr
-    if type(manager) is not LazyBlockManager or manager._state is not grouped._held._mgr._state:
-        return None
+    held = grouped._held._mgr
+    if type(manager) is LazyBlockManager:
+        if type(held) is not LazyBlockManager or manager._state is not held._state:
+            return None
+    else:
+        manager = fast_numbers.as_lazy(manager) if type(held) is type(manager) and _same_blocks(frame, grouped._held) else None
+        if manager is None:
+            return None
     items = manager.items
     if selection is None:
         columns = [i for i in range(len(items)) if items[i] != by]

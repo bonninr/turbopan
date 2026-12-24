@@ -42,11 +42,12 @@ from .rows import (
 )  # fmt: skip
 
 __all__ = [
-    "LazyBlockManager", "LazySingleManager", "beside", "combine", "compare", "filter_rows", "gather", "from_parts",
-    "group_by", "join_columns", "pick_rows", "same_rows", "sort_rows", "take_index", "totals", "whole_pieces",
+    "LazyBlockManager", "LazySingleManager", "as_lazy", "beside", "combine", "compare", "filter_rows", "gather", "from_parts",
+    "group_by", "is_scanned", "join_columns", "pick_rows", "same_rows", "sort_rows", "take_index", "totals", "whole_pieces",
 ]  # fmt: skip
 
 MIN_ROWS = 50_000  # smaller results are made at once
+MIN_SCAN = 200_000  # rows from which a scan finds the few rows of a small result sooner than a bool array
 KEEP_SHARE = 16  # and so are results this many times smaller than their source, which they would keep alive
 
 _NO_ROW = np.array(-1, dtype=np.int64)
@@ -1287,6 +1288,17 @@ def _is_small(size, manager):
     return size < MIN_ROWS or size * KEEP_SHARE < manager.shape[1]
 
 
+def is_scanned(manager) -> bool:
+    """Whether an ordinary manager is long enough to be worth a scan."""
+    return type(manager) is BlockManager and manager.shape[1] >= MIN_SCAN
+
+
+def as_lazy(manager):
+    """A pending manager of all rows of an ordinary one, or None."""
+    source = _source(manager)
+    return None if source is None else _lazy(_Frame([source]), [axis.view() for axis in manager.axes])
+
+
 def _parts_of(manager):
     return manager._parts() if type(manager) is LazyBlockManager else [_source(manager)]
 
@@ -1397,7 +1409,7 @@ def filter_rows(manager, key):
         return pick_rows(manager, picked, PendingIndex(Rows(link=picked), _raw_axes(manager)[1]), False)
     found = _narrowed(kept, n, clause)
     small = found.estimate() * n < MIN_ROWS or found.share * KEEP_SHARE < 1
-    if small and not lazy:
+    if small and not lazy and n < MIN_SCAN:
         return None
     index = index_at(_raw_axes(manager)[1], kept, found)
     result = _lazy(_Frame(_kept_parts(parts, found)), [_raw_axes(manager)[0].view(), index])
