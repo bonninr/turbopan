@@ -791,6 +791,8 @@ case("isna f32", lambda: df["f32"].where(df["b"]).isna(), "isna")
 case("isna special", lambda: special.isna(), "isna")
 case("isna datetime", lambda: df["t"].isna(), "isna")
 case("isna timedelta", lambda: (df["t"] - df["t"].min()).isna(), "isna")
+case("take in order", lambda: df[["fn", "s"]].take(np.arange(N)), "range_indexer")
+case("take nearly in order", lambda: df[["fn", "s"]].take(np.r_[np.arange(N - 1), 0]), "range_indexer")
 case("isna frame", lambda: f2c.isna(), "isna")
 case("isna frame mixed", lambda: df[["fn", "t", "i", "s"]].isna(), "isna")
 case("isna strided", lambda: df["fn"].iloc[::2].isna())
@@ -856,12 +858,20 @@ case("rolling named", lambda: df["fn"].rename("x").rolling(9).mean(), "rolling",
 
 # dates
 far = pd.Series(pd.to_datetime(rng.integers(-(2**62), 2**62, N)))
+# around midnight, on days from 1677 to 2262, and the ends of the range
+midnights = rng.integers(-106751, 106751, N) * 86_400_000_000_000 + rng.integers(-1, 2, N)
+midnights[:3] = [-(2**63), -(2**63) + 1, 2**63 - 1]
+midnights = pd.Series(pd.to_datetime(midnights), index=np.arange(N) * 3, name="m")
 for unit in ["s", "ms", "us", "ns"]:
     for field in "year month day hour minute second dayofweek dayofyear quarter days_in_month microsecond is_month_end".split():
-        native = ("date_field",) if field not in ("microsecond", "is_month_end") else ()
+        native = ("date_field", "date_column") if field not in ("microsecond", "is_month_end") else ()
         case(f"dt.{field} {unit}", lambda f=field, u=unit: getattr(df["t"].dt.as_unit(u).dt, f), *native)
         case(f"dt.{field} far {unit}", lambda f=field, u=unit: getattr(far.dt.as_unit(u).dt, f), *native)
+        case(f"dt.{field} midnight {unit}", lambda f=field, u=unit: getattr(midnights.dt.as_unit(u).dt, f), *native)
 case("dt tz", lambda: df["t"].dt.tz_localize("UTC").dt.tz_convert("America/New_York").dt.hour)
+case("dt index year", lambda: pd.DatetimeIndex(df["t"]).year, "date_field")
+case("dt weekday", lambda: midnights.dt.weekday, "date_column")
+case("dt written", lambda: midnights.dt.year.mask(midnights.dt.day_of_week == 2, -1), "date_column")
 case("groupby month", lambda: df.groupby(df["t"].dt.month)["f"].max())
 
 

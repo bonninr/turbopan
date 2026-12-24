@@ -699,7 +699,25 @@ inline bool has_negative(const py::array_t<std::int64_t, py::array::c_style>& va
   return found.load();
 }
 
+// Whether values[i] is i for every item.
+inline bool counts_up(const py::array_t<std::int64_t, py::array::c_style>& values) {
+  const std::int64_t* v = values.data();
+  const std::int64_t n = values.size();
+  std::atomic<bool> found{false};
+  py::gil_scoped_release nogil;
+  turbopan::parallel_for(n, detail_array::kGrainBytes / 8, [&](std::int64_t lo, std::int64_t hi) {
+    constexpr std::int64_t kStep = 4096;
+    for (std::int64_t at = lo; at < hi && !found.load(std::memory_order_relaxed); at += kStep) {
+      std::int64_t off = 0;
+      for (std::int64_t i = at, end = std::min(hi, at + kStep); i < end; ++i) off |= v[i] ^ i;
+      if (off) found.store(true, std::memory_order_relaxed);
+    }
+  });
+  return !found.load();
+}
+
 inline void bind_array_kernels(py::module_& m) {
+  m.def("counts_up", &counts_up, py::arg("values"));
   m.def("has_negative", &has_negative, py::arg("values"));
   m.def("round_i64", &round_i64, py::arg("values"), py::arg("unit"), py::arg("op"));
   m.def("float_to_int", &float_to_int, py::arg("values"));

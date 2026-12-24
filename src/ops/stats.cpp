@@ -1029,18 +1029,21 @@ struct Civil {
   int month, day;
 };
 
-// Proleptic Gregorian date of a day count since 1970-01-01. Years are counted
+// Proleptic Gregorian date of a day count since 0000-03-01. Years are counted
 // from March, which puts the leap day last.
-Civil civil(i64 days) {
-  days += 719468;  // 0000-03-01
-  const i64 era = (days >= 0 ? days : days - 146096) / 146097;
-  const unsigned doe = static_cast<unsigned>(days - era * 146097);
+constexpr i64 kEpoch = 719468;  // 1970-01-01
+Civil civil(unsigned doe, i64 era) {
   const unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
   const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
   const unsigned mp = (5 * doy + 2) / 153;
   const int month = static_cast<int>(mp < 10 ? mp + 3 : mp - 9);
   return {static_cast<i64>(yoe) + era * 400 + (month <= 2 ? 1 : 0), month, static_cast<int>(doy - (153 * mp + 2) / 5 + 1)};
 }
+Civil civil(i64 days) {
+  const i64 era = (days >= 0 ? days : days - 146096) / 146097;
+  return civil(static_cast<unsigned>(days - era * 146097), era);
+}
+Civil civil(std::uint32_t days) { return civil(days % 146097, days / 146097); }  // most dates: 32 bits are quicker
 
 bool leap(i64 y) { return y % 4 == 0 && (y % 100 != 0 || y % 400 == 0); }
 
@@ -1051,40 +1054,72 @@ constexpr int kMonthDays[] = {0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
 
 void date_field(DateField field, const i64* values, i64 n, i64 ticks_per_second, std::int32_t* out) {
   const i64 per_day = 86400 * ticks_per_second;
+  // v / by, rounded down. The product is off by one at most, which `rest`
+  // tells; a division takes several times as long.
+  const auto divide = [](i64 v, i64 by, double part, i64& rest) {
+    i64 q = static_cast<i64>(static_cast<double>(v) * part);
+    rest = v - q * by;
+    const i64 less = rest < 0 ? 1 : 0;
+    q -= less, rest += less ? by : 0;
+    const i64 more = rest >= by ? 1 : 0;
+    q += more, rest -= more ? by : 0;
+    return q;
+  };
+  // f(days since 0000-03-01, ticks of the day): the days as uint32 or int64.
   const auto fill = [&](auto&& f) {
+    constexpr i64 kStep = 512, kNaT = std::numeric_limits<i64>::min();
     run_chunks(chunk_count(n), n, [&](int, i64 lo, i64 hi) {
-      for (i64 i = lo; i < hi; ++i) {
-        if (values[i] == std::numeric_limits<i64>::min()) {
-          out[i] = -1;
-          continue;
+      const double part = 1.0 / static_cast<double>(per_day);
+      std::uint32_t day[kStep];
+      i64 tick[kStep];
+      for (i64 at = lo; at < hi; at += kStep) {
+        const i64 m = std::min(kStep, hi - at);
+        const i64* v = values + at;
+        bool missing = false;
+        u64 far = 0;
+        for (i64 i = 0; i < m; ++i) {
+          const bool none = v[i] == kNaT;
+          missing |= none;
+          const i64 d = divide(none ? 0 : v[i], per_day, part, tick[i]) + kEpoch;
+          far |= static_cast<u64>(d);
+          day[i] = static_cast<std::uint32_t>(d);
         }
-        i64 day = values[i] / per_day;
-        i64 tick = values[i] - day * per_day;
-        if (tick < 0) {
-          tick += per_day;
-          --day;
+        if (far >> 31) {
+          for (i64 i = 0; i < m; ++i) out[at + i] = static_cast<std::int32_t>(f(divide(v[i], per_day, part, tick[i]) + kEpoch, tick[i]));
+        } else {
+          for (i64 i = 0; i < m; ++i) out[at + i] = static_cast<std::int32_t>(f(day[i], tick[i]));
         }
-        out[i] = static_cast<std::int32_t>(f(day, tick));
+        if (missing)
+          for (i64 i = 0; i < m; ++i)
+            if (v[i] == kNaT) out[at + i] = -1;
       }
     });
   };
+  // Hours, minutes and seconds: whole `unit`s of a day, wrapped at 60 if asked.
+  const auto clock = [&](i64 unit, bool wrap) {
+    fill([=, part = 1.0 / static_cast<double>(unit)](auto, i64 t) {
+      i64 rest;
+      const auto q = static_cast<std::uint32_t>(divide(t, unit, part, rest));
+      return wrap ? q % 60 : q;
+    });
+  };
   switch (field) {
-    case DateField::Year: fill([](i64 d, i64) { return civil(d).year; }); break;
-    case DateField::Month: fill([](i64 d, i64) { return civil(d).month; }); break;
-    case DateField::Day: fill([](i64 d, i64) { return civil(d).day; }); break;
-    case DateField::Hour: fill([&](i64, i64 t) { return t / (3600 * ticks_per_second); }); break;
-    case DateField::Minute: fill([&](i64, i64 t) { return t / (60 * ticks_per_second) % 60; }); break;
-    case DateField::Second: fill([&](i64, i64 t) { return t / ticks_per_second % 60; }); break;
-    case DateField::DayOfWeek: fill([](i64 d, i64) { return ((d + 3) % 7 + 7) % 7; }); break;  // Monday is 0
+    case DateField::Year: fill([](auto d, i64) { return civil(d).year; }); break;
+    case DateField::Month: fill([](auto d, i64) { return civil(d).month; }); break;
+    case DateField::Day: fill([](auto d, i64) { return civil(d).day; }); break;
+    case DateField::Hour: clock(3600 * ticks_per_second, false); break;
+    case DateField::Minute: clock(60 * ticks_per_second, true); break;
+    case DateField::Second: clock(ticks_per_second, true); break;
+    case DateField::DayOfWeek: fill([](auto d, i64) { return ((d + 2) % 7 + 7) % 7; }); break;  // Monday is 0
     case DateField::DayOfYear:
-      fill([](i64 d, i64) {
+      fill([](auto d, i64) {
         const Civil c = civil(d);
         return kDaysBefore[c.month] + c.day + (c.month > 2 && leap(c.year) ? 1 : 0);
       });
       break;
-    case DateField::Quarter: fill([](i64 d, i64) { return (civil(d).month + 2) / 3; }); break;
+    case DateField::Quarter: fill([](auto d, i64) { return (civil(d).month + 2) / 3; }); break;
     case DateField::DaysInMonth:
-      fill([](i64 d, i64) {
+      fill([](auto d, i64) {
         const Civil c = civil(d);
         return kMonthDays[c.month] + (c.month == 2 && leap(c.year) ? 1 : 0);
       });

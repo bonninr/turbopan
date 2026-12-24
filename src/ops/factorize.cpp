@@ -222,28 +222,27 @@ bool mark_labels(const i64* v, i64 n, std::vector<std::uint8_t>& table) {
 
   const int chunks = chunk_count(n);
   std::vector<std::vector<std::uint8_t>> seen(static_cast<size_t>(chunks));
-  std::atomic<bool> outside{false};
+  std::atomic<u64> all{any};
   run_chunks(chunks, n, [&](int t, i64 lo, i64 hi) {
     std::vector<std::uint8_t>& mine = seen[static_cast<size_t>(t)];
     mine.assign(static_cast<size_t>(kLabelLimit), 0);
     std::uint8_t* s = mine.data();
-    for (i64 at = lo; at < hi; at += kStep) {
-      if (outside.load(std::memory_order_relaxed)) return;
-      u64 bits = 0;
+    u64 bits = 0;
+    for (i64 at = lo; at < hi && bits < static_cast<u64>(kLabelLimit); at += kStep) {
+      if (all.load(std::memory_order_relaxed) >= static_cast<u64>(kLabelLimit)) return;
       for (i64 i = at, end = std::min(hi, at + kStep); i < end; ++i) {
         const u64 x = static_cast<u64>(v[i]);
         bits |= x;
         s[x & (kLabelLimit - 1)] = 1;
       }
-      if (bits >= static_cast<u64>(kLabelLimit)) {
-        outside.store(true, std::memory_order_relaxed);
-        return;
-      }
     }
+    all.fetch_or(bits, std::memory_order_relaxed);
   });
-  if (outside.load()) return false;
+  const u64 bits = all.load();
+  if (bits >= static_cast<u64>(kLabelLimit)) return false;
+  const size_t used = std::bit_ceil(bits + 1);  // no label from here on
   for (const auto& part : seen)
-    for (i64 k = 0; k < kLabelLimit; ++k) table[static_cast<size_t>(k)] |= part[static_cast<size_t>(k)];
+    for (size_t k = 0; k < used; ++k) table[k] |= part[k];
   return true;
 }
 

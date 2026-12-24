@@ -115,6 +115,12 @@ def _patch_cached(name, cls, attr, native) -> None:
     _undo.append(lambda: setattr(cls, attr, original))
 
 
+def _patch_property(name, cls, attr, native) -> None:
+    original = cls.__dict__[attr]
+    setattr(cls, attr, property(_accelerate(name, native, original.fget)))
+    _undo.append(lambda: setattr(cls, attr, original))
+
+
 def _patch_method(name, cls, attr, native) -> None:
     original = cls.__dict__[attr]
     setattr(cls, attr, _accelerate(name, native, original))
@@ -141,7 +147,7 @@ def install(strict: bool = False, fast: bool = False) -> bool:
         return False
     _FAST = fast
 
-    from pandas._libs import algos
+    from pandas._libs import algos, lib
     from pandas._libs.tslibs import fields
     from pandas._libs.window import aggregations
     from pandas.core import algorithms, nanops, sorting
@@ -156,6 +162,7 @@ def install(strict: bool = False, fast: bool = False) -> bool:
     from pandas.core.window.rolling import BaseWindow
     from pandas.core.groupby import grouper, ops
     from pandas.core.groupby.groupby import GroupBy
+    from pandas.core.indexes.accessors import Properties
     from pandas.core.internals import managers
     from pandas.core.reshape import merge
     from pandas.core.strings.object_array import ObjectStringArrayMixin
@@ -181,6 +188,7 @@ def install(strict: bool = False, fast: bool = False) -> bool:
         _patch_function("shift", transforms, "shift", _shift)
         _patch_method("shift_view", Block, "shift", _block_shift)
         _patch_method("isna", DatetimeLikeArrayMixin, "isna", _datetimelike_isna)
+        _patch_property("isna", DatetimeLikeArrayMixin, "_hasna", _datetimelike_hasna)
         _patch_method("fillna", Block, "fillna", _block_fillna)
         _patch_method("block_where", Block, "where", _block_where)
         _patch_method("series_where", NDFrame, "_where", _series_where)
@@ -206,6 +214,8 @@ def install(strict: bool = False, fast: bool = False) -> bool:
         _patch_function("std", nanops, "nanstd", _nanstd)
         _patch_function("corr", algos, "nancorr", _nancorr)
         _patch_function("date_field", fields, "get_date_field", _date_field)
+        _patch_method("date_column", Properties, "_delegate_property_get", _date_column)
+        _patch_function("range_indexer", lib, "is_range_indexer", _is_range_indexer)
         for how in ("sum", "mean", "var", "min", "max"):
             _patch_function(f"rolling_{how}", aggregations, f"roll_{how}", _roll(how))
         _patch_method("rolling", BaseWindow, "_apply", _rolling_apply)
@@ -630,13 +640,9 @@ def _value_counts(values, dropna, mask=None):
         return NotImplemented if missing and not dropna else (uniques, counts, missing)
     else:
         return NotImplemented
-    missing = int(np.count_nonzero(codes < 0))
-    if missing:
-        if not dropna:
-            return NotImplemented
-        codes = codes[codes >= 0]
-    counts = np.bincount(codes, minlength=len(uniques))
-    return uniques, counts.astype(np.int64, copy=False), missing
+    counts = kernels.group_count(codes, len(uniques))
+    missing = len(codes) - int(counts.sum())
+    return NotImplemented if missing and not dropna else (uniques, counts, missing)
 
 
 def _value_counts_sorted(values, sort=True, ascending=False, normalize=False, bins=None, dropna=True):
@@ -694,6 +700,12 @@ def _as_fast(x, dtype):
     if type(x) is pd.arrays.StringArray and x.dtype == dtype:
         return FastStringArray._from_objects(x._ndarray, dtype)
     return None
+
+
+def _is_range_indexer(left, n):
+    if not _is_plain(left) or left.dtype != np.int64 or left.ndim != 1 or n < MIN_ELEMENTS or not left.flags.c_contiguous:
+        return NotImplemented
+    return left.size == n and kernels.counts_up(left)
 
 
 def _fast_join_indexers(left_keys, right_keys, sort=False, how="inner"):
@@ -1511,6 +1523,13 @@ def _datetimelike_isna(self):
     return _isna_array(values)
 
 
+def _datetimelike_hasna(self):
+    values = self._ndarray
+    if not _is_plain(values) or values.size < MIN_ELEMENTS or not values.flags.c_contiguous:
+        return NotImplemented
+    return kernels.int_reduce(values.view(np.int64).ravel(), 1) == pd.NaT._value
+
+
 def _block_fillna(self, value, limit=None, inplace=False):
     values = self.values
     if limit is not None or inplace is not False or not _is_plain(values) or values.dtype != np.float64:
@@ -1894,6 +1913,9 @@ def _window_bounds(self, num_values=0, min_periods=None, center=None, closed=Non
 
 
 _DATE_FIELDS = {name: i for i, name in enumerate(["Y", "M", "D", "h", "m", "s", "dow", "doy", "q", "dim"])}
+_DATE_NAMES = frozenset(
+    "year month day hour minute second weekday dayofweek day_of_week dayofyear day_of_year quarter daysinmonth days_in_month".split()
+)
 _TICKS = {7: 1, 8: 10**3, 9: 10**6, 10: 10**9}  # numpy unit code -> ticks per second
 
 
@@ -1902,6 +1924,19 @@ def _date_field(dtindex, field, reso=10):
     if code is None or ticks is None or len(dtindex) < MIN_ELEMENTS or dtindex.dtype != np.int64:
         return NotImplemented
     return kernels.date_field(np.ascontiguousarray(dtindex), code, ticks)
+
+
+def _date_column(self, name):
+    """Series.dt.year and the like, without the copy that Series() makes."""
+    parent = self._parent
+    if name not in _DATE_NAMES or type(parent) is not pd.Series or len(parent) < MIN_ELEMENTS:
+        return NotImplemented
+    if getattr(parent.dtype, "kind", "") != "M":
+        return NotImplemented
+    result = getattr(self._get_values(), name)  # of an index made for it
+    made = result._values if isinstance(result, pd.Index) else np.asarray(result)
+    index = (parent if self.orig is None else self.orig).index
+    return pd.Series(made, index=index, name=self.name, copy=False).__finalize__(parent)
 
 
 # ---------------------------------------------------------------------------

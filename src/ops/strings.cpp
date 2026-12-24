@@ -290,21 +290,26 @@ void sort_refs(const StrRef* refs, const i64* rows, i64 n, bool ascending, i64* 
 }  // namespace
 
 double repeated_share(const void* const* objects, i64 n) {
-  const i64 m = std::min<i64>(n, 16384);
-  if (m < 2) return 0;
-  std::vector<std::uintptr_t> sample(static_cast<size_t>(m));
-  for (i64 i = 0; i < m; ++i) sample[static_cast<size_t>(i)] = reinterpret_cast<std::uintptr_t>(objects[n / m * i]);
-  std::sort(sample.begin(), sample.end());
-  double pairs = 0;  // pairs of equal pointers; m^2 / 2d are expected among d values
-  for (size_t i = 0; i < sample.size();) {
-    size_t j = i + 1;
-    while (j < sample.size() && sample[j] == sample[i]) ++j;
-    pairs += static_cast<double>(j - i) * static_cast<double>(j - i - 1) / 2;
-    i = j;
+  // Few values show in a small sample already.
+  for (const i64 most : {i64{1024}, i64{16384}}) {
+    const i64 m = std::min<i64>(n, most);
+    if (m < 2) return 0;
+    std::vector<std::uintptr_t> sample(static_cast<size_t>(m));
+    for (i64 i = 0; i < m; ++i) sample[static_cast<size_t>(i)] = reinterpret_cast<std::uintptr_t>(objects[n / m * i]);
+    std::sort(sample.begin(), sample.end());
+    double pairs = 0;  // pairs of equal pointers; m^2 / 2d are expected among d values
+    for (size_t i = 0; i < sample.size();) {
+      size_t j = i + 1;
+      while (j < sample.size() && sample[j] == sample[i]) ++j;
+      pairs += static_cast<double>(j - i) * static_cast<double>(j - i - 1) / 2;
+      i = j;
+    }
+    if (pairs < 64 && m < n && m == 1024) continue;
+    if (pairs < 4) return 0;
+    const double distinct = static_cast<double>(m) * static_cast<double>(m) / (2 * pairs);
+    return std::clamp(1 - distinct / static_cast<double>(n), 0.0, 1.0);
   }
-  if (pairs < 4) return 0;
-  const double distinct = static_cast<double>(m) * static_cast<double>(m) / (2 * pairs);
-  return std::clamp(1 - distinct / static_cast<double>(n), 0.0, 1.0);
+  return 0;
 }
 
 i64 factorize_strings(const void* const* objects, i64 n, StrResolver resolve, bool sort, i64* codes,
