@@ -12,7 +12,9 @@ namespace turbopan::simd {
 
 extern const Loops kBasic;
 #if defined(TURBOPAN_X86)
-extern const Loops kAvx2, kAvx512;
+extern const Loops kSse4, kAvx2, kAvx512;
+#elif defined(TURBOPAN_ARM64)
+extern const Loops kNeon;
 #endif
 
 namespace {
@@ -20,12 +22,15 @@ namespace {
 #if defined(TURBOPAN_X86)
 #if defined(_MSC_VER) && !defined(__clang__)
 struct Has {
-  bool avx2 = false, avx512 = false;
+  bool sse4 = false, avx2 = false, avx512 = false;
   Has() {
     int r[4];  // eax, ebx, ecx, edx
     __cpuid(r, 0);
-    if (r[0] < 7) return;
+    const int most = r[0];
     __cpuid(r, 1);
+    constexpr int kSse4Bits = 1 << 9 | 1 << 19 | 1 << 20 | 1 << 23;  // SSSE3, SSE4.1, SSE4.2, POPCNT
+    sse4 = (r[2] & kSse4Bits) == kSse4Bits;
+    if (most < 7) return;
     if (!(r[2] >> 27 & 1)) return;  // the system does not say which registers it saves
     const unsigned long long saved = _xgetbv(0);
     __cpuidex(r, 7, 0);
@@ -37,9 +42,10 @@ struct Has {
 };
 #else
 struct Has {
-  bool avx2, avx512;
+  bool sse4, avx2, avx512;
   Has() {
     __builtin_cpu_init();
+    sse4 = __builtin_cpu_supports("ssse3") && __builtin_cpu_supports("sse4.2") && __builtin_cpu_supports("popcnt");
     avx2 = __builtin_cpu_supports("avx2");
     avx512 = avx2 && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq") &&
              __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl");
@@ -48,6 +54,7 @@ struct Has {
 #endif
 #endif
 
+// The loops for SSE4 and NEON are left out as long as nobody has tested them.
 const Loops& best() {
 #if defined(TURBOPAN_X86)
   static const Has has;
@@ -63,8 +70,11 @@ const Loops* loops_named(const char* name) {
   if (!std::strcmp(name, "basic")) return &kBasic;
 #if defined(TURBOPAN_X86)
   static const Has has;
+  if (!std::strcmp(name, "sse4") && has.sse4) return &kSse4;
   if (!std::strcmp(name, "avx2") && has.avx2) return &kAvx2;
   if (!std::strcmp(name, "avx512") && has.avx512) return &kAvx512;
+#elif defined(TURBOPAN_ARM64)
+  if (!std::strcmp(name, "neon")) return &kNeon;
 #endif
   return nullptr;
 }

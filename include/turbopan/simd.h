@@ -64,7 +64,8 @@ struct Loops {
   void (*bins)(const double* v, double low, double scale, std::int32_t top, std::int64_t n, std::int32_t* out);
 };
 
-// Those in use. TURBOPAN_SIMD=basic, avx2 or avx512 asks for a lower one.
+// Those in use. TURBOPAN_SIMD=basic, avx2 or avx512 asks for a lower one, and
+// sse4 or neon for one that is not tested yet: neither is ever the default.
 const Loops& loops();
 
 // Those of one name, or null if the processor or the build lacks them.

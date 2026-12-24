@@ -90,6 +90,7 @@ Single operations without fast mode, 1,000,000 rows (`python bench/bench_dropin.
 - Packed copies take up to 5 more bytes per value of the columns that fast mode reads again; `TURBOPAN_PACKS=0` turns them off, `TURBOPAN_BITS=0` keeps whole bytes.
 - Fast mode does work at once while a program holds an array on the memory of the frame.
 - Text columns stored by pyarrow, which pandas uses when pyarrow is installed, run in pandas.
+- The hand-written loops for SSE4.2 and for ARM64 (NEON) are untested and off: `TURBOPAN_SIMD=sse4` or `TURBOPAN_SIMD=neon` turns them on. Without it, processors below AVX2 and ARM run the plain C++ loops, which are tested.
 
 ## Tests
 

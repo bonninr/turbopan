@@ -33,16 +33,20 @@ target_include_directories(turbopan PUBLIC include PRIVATE src)
 target_link_libraries(turbopan PUBLIC Threads::Threads)
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND NOT CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
-  target_sources(turbopan PRIVATE src/simd/avx2.cpp src/simd/avx512.cpp)
+  target_sources(turbopan PRIVATE src/simd/sse4.cpp src/simd/avx2.cpp src/simd/avx512.cpp)
   target_compile_definitions(turbopan PRIVATE TURBOPAN_X86)
   if(MSVC)
     set_source_files_properties(src/simd/avx2.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX2)
     set_source_files_properties(src/simd/avx512.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX512)
   else()
+    set_source_files_properties(src/simd/sse4.cpp PROPERTIES COMPILE_OPTIONS "-msse4.2;-mpopcnt")
     set_source_files_properties(src/simd/avx2.cpp PROPERTIES COMPILE_OPTIONS -mavx2)
     set_source_files_properties(src/simd/avx512.cpp PROPERTIES COMPILE_OPTIONS
       "-mavx512f;-mavx512dq;-mavx512bw;-mavx512vl;-mpopcnt")
   endif()
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$" OR CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
+  target_sources(turbopan PRIVATE src/simd/neon.cpp)  # part of every such processor: no option needed
+  target_compile_definitions(turbopan PRIVATE TURBOPAN_ARM64)
 endif()
 
 find_package(Python 3.11 COMPONENTS Interpreter Development.Module REQUIRED)

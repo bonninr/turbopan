@@ -1,6 +1,7 @@
 // Every version of the loops against plain C++, bit for bit.
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <random>
@@ -281,6 +282,11 @@ void check(const char* name) {
 TEST(basic) { check("basic"); }
 TEST(avx2) { check("avx2"); }
 TEST(avx512) { check("avx512"); }
-TEST(in_use) { CHECK(loops_named(loops().name) == &loops()); }
+// Those for SSE4 and NEON are not run here yet, and nothing takes them by itself.
+TEST(in_use) {
+  CHECK(loops_named(loops().name) == &loops());
+  if (!std::getenv("TURBOPAN_SIMD"))
+    for (const char* untested : {"sse4", "neon"}) CHECK(std::strcmp(loops().name, untested) != 0);
+}
 
 int main() { return test::run_all(); }
