@@ -5,6 +5,10 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      python:
+        description: Python versions to build for (cp313, or cp3* for all)
+        default: cp313
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -34,7 +38,7 @@ jobs:
       - uses: pypa/cibuildwheel@c00fd09edf27d24e38c7ca523f71e198115bee93 # v4.4.0
         env:
           # A pull request gets one Python, a release all of them.
-          CIBW_BUILD: ${{ github.event_name == 'pull_request' && 'cp313' || 'cp3*' }}-${{ matrix.platform }}
+          CIBW_BUILD: ${{ github.event_name == 'pull_request' && 'cp313' || inputs.python || 'cp3*' }}-${{ matrix.platform }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: wheels-${{ matrix.platform }}
