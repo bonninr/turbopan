@@ -12,10 +12,17 @@ namespace turbopan {
 int num_threads();
 void set_num_threads(int n);  // 0 = automatic
 
+// How many last-level caches the processors of this process have; 1 where the
+// system does not tell.
+int last_caches();
+
 // Runs job(0..tasks-1) across the pool (including the calling thread),
 // returning when all tasks are done. Tasks are claimed dynamically, so there
 // may be more tasks than threads; nested calls run inline on the caller; the
 // first exception thrown by a task is rethrown here.
+//
+// Task t of a job runs near where task t of an earlier one ran, if both have
+// as many: loops that cut the same data in the same way find it in the cache.
 void parallel_run(int tasks, const std::function<void(int)>& job);
 
 // Parallel loop over [0, n) with a minimum grain size.
