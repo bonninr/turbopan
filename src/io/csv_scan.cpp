@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cerrno>
 #include <charconv>
+#include <cmath>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -11,6 +13,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <type_traits>
 #include <utility>
 
@@ -20,6 +23,10 @@
 #if defined(_M_X64) || defined(__SSE2__)
 #include <emmintrin.h>
 #define TURBOPAN_CSV_SSE2 1
+#endif
+
+#ifdef __APPLE__
+#include <xlocale.h>
 #endif
 
 #ifdef _WIN32
@@ -216,6 +223,21 @@ Class classify_word(const char* p, u32 n, double* bool_out) {
   return kText;
 }
 
+// Numbers with more digits or larger powers than decimal_to_double takes.
+bool read_long(const char* p, const char* e, double* f) {
+#ifdef __APPLE__  // its library has no from_chars for double
+  static const locale_t plain = newlocale(LC_ALL_MASK, "C", nullptr);
+  const std::string text(p, e);
+  char* end = nullptr;
+  errno = 0;
+  *f = strtod_l(text.c_str(), &end, plain);
+  return end == text.c_str() + text.size() && !(errno == ERANGE && (*f == 0 || std::isinf(*f)));
+#else
+  const auto r = std::from_chars(p, e, *f);
+  return r.ptr == e && r.ec == std::errc{};
+#endif
+}
+
 // Class of a field; kInt sets *i, kFloat sets *f, kBool sets *f to 0 or 1.
 Class classify(const char* p, u32 n, i64* i, double* f) {
   const char* const e = p + n;
@@ -262,8 +284,7 @@ Class classify(const char* p, u32 n, i64* i, double* f) {
       i64 significant = whole + fraction;
       for (const char* z = digits; significant > 19 && (*z == '0' || *z == '.'); ++z) significant -= *z == '0' ? 1 : 0;
       if (significant <= 19 && decimal_to_double(w, exponent - fraction, negative, f)) return kFloat;
-      const auto r = std::from_chars(p, e, *f);
-      return r.ptr == e && r.ec == std::errc{} ? kFloat : kOdd;
+      return read_long(p, e, f) ? kFloat : kOdd;
     }
   }
 
