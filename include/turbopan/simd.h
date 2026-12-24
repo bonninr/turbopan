@@ -49,6 +49,9 @@ struct Loops {
   // out[i] = (base + v[i]) / unit, or NaN where v[i] is the largest item (of
   // 4 bytes: 2^31 - 1, the largest there is).
   void (*decimals[3])(const void* v, double base, double unit, std::int64_t n, double* out);
+  // n numbers, a multiple of 8, of `width` bits (1 to 25) one after the other,
+  // the lowest bits first. Reads up to 16 bytes past their end.
+  void (*unbits)(const std::uint8_t* v, int width, std::int64_t n, std::uint32_t* out);
   // out[i] = (v[i] - low) * scale, cut to [0, top] and rounded down; top + 1 for NaN.
   void (*bins)(const double* v, double low, double scale, std::int32_t top, std::int64_t n, std::int32_t* out);
 };

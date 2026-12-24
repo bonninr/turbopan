@@ -19,7 +19,7 @@ Status: draft for pandas 3.1.
 
 Xeon E3-1240 v3, 4 cores, Linux, pandas 3.1.2 and polars 2.2.0.
 
-Chains of operations in fast mode against the fastest of three polars modes (eager, lazy, streaming), chosen per chain; 4,000,000 rows, median of 5 rounds (`python bench/bench_chains.py 4000000 5`). A column that is read again gets a packed copy of 1 to 4 bytes per value, so repeated use is faster than the first:
+Chains of operations in fast mode against the fastest of three polars modes (eager, lazy, streaming), chosen per chain; 4,000,000 rows, median of 5 rounds (`python bench/bench_chains.py 4000000 5`). A column that is read again gets a packed copy of 1 to 4 bytes per value, so repeated use is faster than the first. Copies larger than the last cache take only the bits that each block of 1024 values needs, where that saves at least a fifth:
 
 | Chain | First use | Repeated use |
 |---|---|---|
@@ -87,7 +87,7 @@ Single operations without fast mode, 1,000,000 rows (`python bench/bench_dropin.
 
 ## Limits
 
-- Packed copies take up to 5 more bytes per value of the columns that fast mode reads again; `TURBOPAN_PACKS=0` turns them off.
+- Packed copies take up to 5 more bytes per value of the columns that fast mode reads again; `TURBOPAN_PACKS=0` turns them off, `TURBOPAN_BITS=0` keeps whole bytes.
 - Fast mode does work at once while a program holds an array on the memory of the frame.
 - Text columns stored by pyarrow, which pandas uses when pyarrow is installed, run in pandas.
 

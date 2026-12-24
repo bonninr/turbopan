@@ -126,6 +126,7 @@ inline std::uint64_t inside(const std::uint8_t* v, std::uint8_t first, std::uint
   return half(v) | static_cast<std::uint64_t>(half(v + 32)) << 32;
 }
 
+#include "unbits.inl"
 #include "loops.inl"
 
 }  // namespace

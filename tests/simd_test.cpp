@@ -126,8 +126,28 @@ void check_narrow(const Loops& l, int width, i64 n) {
   }
 }
 
+void check_unbits(const Loops& l) {
+  std::mt19937_64 random(11);
+  for (int width = 1; width <= 25; ++width) {
+    constexpr i64 kItems = 1024;
+    std::vector<std::uint8_t> packed(static_cast<std::size_t>(kItems / 8 * width) + 16);
+    std::vector<std::uint32_t> want(kItems), got(kItems, 9);
+    for (std::size_t i = 0; i < want.size(); ++i) {
+      want[i] = static_cast<std::uint32_t>(random()) & ((1u << width) - 1);
+      if (random() % 16 == 0) want[i] = (1u << width) - 1;
+      for (int k = 0; k < width; ++k) {
+        const std::size_t bit = i * static_cast<std::size_t>(width) + static_cast<std::size_t>(k);
+        packed[bit / 8] = static_cast<std::uint8_t>(packed[bit / 8] | (want[i] >> k & 1) << bit % 8);
+      }
+    }
+    l.unbits(packed.data(), width, kItems, got.data());
+    CHECK(got == want);
+  }
+}
+
 void check(const char* name) {
   const Loops* l = loops_named(name);
+  if (l) check_unbits(*l);
   if (!l) {
     std::cout << "        " << name << " is not available here\n";
     return;

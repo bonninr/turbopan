@@ -84,6 +84,7 @@ inline std::uint64_t inside(const std::uint8_t* v, std::uint8_t first, std::uint
   return _mm512_cmple_epu8_mask(x, _mm512_set1_epi8(static_cast<char>(span)));
 }
 
+#include "unbits.inl"
 #include "loops.inl"
 
 }  // namespace

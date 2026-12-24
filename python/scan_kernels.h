@@ -312,8 +312,9 @@ inline LookupPtr make_lookup(const Int64Array& keys) {
 inline void bind_scan_kernels(py::module_& m) {
   py::class_<algo::Codes, CodesPtr>(m, "Codes", "One byte per value of a column, in the order of the values.")
       .def_property_readonly("nbytes", &algo::Codes::bytes);
-  py::class_<algo::Narrow, NarrowPtr>(m, "Narrow", "The values of a column in 1, 2 or 4 bytes each.")
+  py::class_<algo::Narrow, NarrowPtr>(m, "Narrow", "The values of a column in 1, 2 or 4 bytes or fewer bits each.")
       .def_property_readonly("nbytes", &algo::Narrow::bytes)
+      .def_property_readonly("in_bits", &algo::Narrow::in_bits)
       .def_property_readonly("width", &algo::Narrow::width);
   py::class_<algo::Lookup, LookupPtr>(m, "Lookup", "Row numbers by key.").def_property_readonly("nbytes", &algo::Lookup::bytes);
   m.def("make_codes", &make_codes, py::arg("values"));

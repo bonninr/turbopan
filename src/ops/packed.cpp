@@ -5,6 +5,7 @@
 #include <atomic>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -336,6 +337,141 @@ std::shared_ptr<Narrow> Narrow::pack(const double* values, i64 n, double base, d
   return made;
 }
 
+namespace {
+
+constexpr int kMostBits = 25, kAll = 32;
+constexpr std::int64_t kMostOdd = 64;
+constexpr std::uint32_t kNoNumber = 0x7FFFFFFF;  // NaN among 4-byte decimals
+
+// TURBOPAN_BITS=0 keeps bytes, 1 takes bits wherever they are smaller.
+char wish() {
+  const char* w = std::getenv("TURBOPAN_BITS");
+  return w ? *w : '\0';
+}
+
+}  // namespace
+
+// From items of type U to bits, if that saves a fifth.
+template <class U>
+void Narrow::squeeze() {
+  const i64 blocks = block_count(n_);
+  const auto* from = static_cast<const U*>(data_.data());
+  std::vector<Block> found(static_cast<size_t>(blocks));
+  std::vector<i64> size(static_cast<size_t>(blocks), 0);
+  const auto missing = [this](U x) { return !integer_ && static_cast<std::int32_t>(x) == kMissing<U>; };
+  const auto length = [this](i64 b) { return std::min(kBlock, n_ - b * kBlock); };
+  each_part(n_, [&](int, i64 first, i64 last) {
+    for (i64 b = first; b < last; ++b) {
+      if (!holds(b * kBlock)) continue;
+      const U* v = from + b * kBlock;
+      const i64 m = length(b);
+      Block& block = found[static_cast<size_t>(b)];
+      std::uint32_t low = std::numeric_limits<std::uint32_t>::max();
+      for (i64 i = 0; i < m; ++i) {
+        if (missing(v[i])) block.gaps = true;
+        else low = std::min(low, static_cast<std::uint32_t>(v[i]));
+      }
+      block.low = block.gaps ? low - 1 : low;
+      std::array<i64, kAll + 1> need{};
+      for (i64 i = 0; i < m; ++i) ++need[static_cast<size_t>(missing(v[i]) ? 0 : std::bit_width(static_cast<std::uint32_t>(v[i]) - block.low))];
+      i64 best = kBlock * 4, odd = 0;
+      block.width = kAll;
+      for (int w = kAll; w-- > 0;) {
+        odd += need[static_cast<size_t>(w) + 1];
+        if (odd > kMostOdd) break;
+        const i64 bytes = kBlock / 8 * w + 6 * odd;
+        if (w <= kMostBits && bytes < best) best = bytes, block.width = static_cast<std::uint8_t>(w), block.odd = static_cast<std::uint16_t>(odd);
+      }
+      size[static_cast<size_t>(b)] = (best + 31) / 32 * 32;
+    }
+  });
+  i64 total = 0;
+  for (size_t b = 0; b < found.size(); ++b) found[b].at = total, total += size[b];
+  if (total + blocks * static_cast<i64>(sizeof(Block)) > n_ * width_ / 5 * 4) return;
+  Buffer bits = padded(total);
+  auto* out = static_cast<std::uint8_t*>(bits.data());
+  each_part(n_, [&](int, i64 first, i64 last) {
+    for (i64 b = first; b < last; ++b) {
+      if (!size[static_cast<size_t>(b)]) continue;
+      const Block& block = found[static_cast<size_t>(b)];
+      const U* v = from + b * kBlock;
+      const i64 m = length(b);
+      std::uint8_t* p = out + block.at;
+      std::memset(p, 0, static_cast<size_t>(size[static_cast<size_t>(b)]));
+      std::uint8_t* odd = p + kBlock / 8 * block.width;
+      std::uint8_t* place = odd + 4 * i64{block.odd};
+      u64 held = 0;  // bits not written yet
+      int count = 0;
+      for (i64 i = 0; i < m; ++i) {
+        std::uint32_t x = missing(v[i]) ? 0 : static_cast<std::uint32_t>(v[i]) - block.low;
+        if (block.width < kAll && x >> block.width) {
+          const auto at = static_cast<std::uint16_t>(i);
+          std::memcpy(odd, &x, 4), odd += 4;
+          std::memcpy(place, &at, 2), place += 2;
+          x = 0;
+        }
+        held |= u64{x} << count;
+        for (count += block.width; count >= 8; count -= 8, held >>= 8) *p++ = static_cast<std::uint8_t>(held);
+      }
+      if (count) *p = static_cast<std::uint8_t>(held);
+    }
+  });
+  data_ = std::move(bits);
+  blocks_ = std::move(found);
+}
+
+std::shared_ptr<Narrow> Narrow::finish(std::shared_ptr<Narrow> made) {
+  const char how = wish();
+  if (!made || made->width_ == 1 || how == '0') return made;
+  if (how != '1' && made->n_ * made->width_ <= last_cache_bytes()) return made;
+  if (made->width_ == 2) made->squeeze<std::uint16_t>();
+  else made->squeeze<std::uint32_t>();
+  return made;
+}
+
+const std::uint32_t* Narrow::unpack(i64 at, std::uint32_t* stage, std::uint32_t& low) const {
+  const Block& block = blocks_[static_cast<size_t>(at / kBlock)];
+  const auto* p = static_cast<const std::uint8_t*>(data_.data()) + block.at;
+  low = block.low;
+  const std::uint32_t* items = stage;
+  if (block.width == kAll) items = reinterpret_cast<const std::uint32_t*>(p);
+  else if (block.width) simd::loops().unbits(p, block.width, kBlock, stage);
+  else std::memset(stage, 0, kBlock * 4);
+  if (block.odd) {
+    const auto* odd = reinterpret_cast<const std::uint32_t*>(p + kBlock / 8 * block.width);
+    const auto* place = reinterpret_cast<const std::uint16_t*>(odd + block.odd);
+    for (int k = 0; k < block.odd; ++k) stage[place[k]] = odd[k];
+  }
+  if (block.gaps) {
+    for (i64 i = 0; i < kBlock; ++i) stage[i] = items[i] ? items[i] + low : kNoNumber;
+    low = 0;
+    return stage;
+  }
+  return items;
+}
+
+std::uint32_t Narrow::item(i64 row) const {
+  const Block& block = blocks_[static_cast<size_t>(row / kBlock)];
+  const auto* p = static_cast<const std::uint8_t*>(data_.data()) + block.at;
+  const i64 i = row % kBlock;
+  std::uint32_t x = 0;
+  if (block.width == kAll) {
+    std::memcpy(&x, p + 4 * i, 4);
+  } else {
+    const i64 bit = i * block.width;
+    std::memcpy(&x, p + bit / 8, 4);
+    x = x >> (bit % 8) & ((std::uint32_t{1} << block.width) - 1);
+    if (block.odd && x == 0) {
+      const auto* odd = reinterpret_cast<const std::uint32_t*>(p + kBlock / 8 * block.width);
+      const auto* place = reinterpret_cast<const std::uint16_t*>(odd + block.odd);
+      const auto* end = place + block.odd;
+      const auto* found = std::lower_bound(place, end, static_cast<std::uint16_t>(i));
+      if (found != end && *found == i) x = odd[found - place];
+    }
+  }
+  return block.gaps && x == 0 ? kNoNumber : x + block.low;
+}
+
 std::shared_ptr<const Narrow> Narrow::make(const void* values, bool integer, i64 n) {
   if (n <= 0) return nullptr;
   if (integer) {
@@ -355,7 +491,7 @@ std::shared_ptr<const Narrow> Narrow::make(const void* values, bool integer, i64
       if (width == 1) made = pack<std::uint8_t>(v, n, base(255));
       if (width == 2) made = pack<std::uint16_t>(v, n, base(65535));
       if (width == 4) made = pack<std::uint32_t>(v, n, base(kLargest<std::uint32_t>));
-      if (made) return made;
+      if (made) return finish(std::move(made));
     }
     return nullptr;
   }
@@ -386,7 +522,7 @@ std::shared_ptr<const Narrow> Narrow::make(const void* values, bool integer, i64
       if (width == 1) made = pack<std::uint8_t>(v, n, base(254), unit);
       if (width == 2) made = pack<std::uint16_t>(v, n, base(65534), unit);
       if (width == 4) made = pack<std::uint32_t>(v, n, base(0x7FFFFFFE), unit);
-      if (made) return made;
+      if (made) return finish(std::move(made));
     }
     return nullptr;  // finer steps only take more room
   }
@@ -402,15 +538,36 @@ std::shared_ptr<const Narrow> Narrow::make(std::shared_ptr<const Codes> codes) {
 }
 
 void Narrow::ints(i64 at, i64 m, i64* out) const {
+  if (in_bits()) {
+    alignas(64) std::uint32_t stage[kBlock];
+    std::uint32_t low;
+    const std::uint32_t* items = unpack(at, stage, low);
+    simd::loops().widen[2](items, static_cast<i64>(static_cast<u64>(base_) + low), m, out);
+    return;
+  }
   simd::loops().widen[width_index(width_)](static_cast<const std::uint8_t*>(data()) + at * width_, base_, m, out);
 }
 
 void Narrow::offsets(i64 at, i64 m, i64 from, std::uint32_t* out) const {
   const auto base = static_cast<std::uint32_t>(static_cast<u64>(base_) - static_cast<u64>(from));
+  if (in_bits()) {
+    alignas(64) std::uint32_t stage[kBlock];
+    std::uint32_t low;
+    const std::uint32_t* items = unpack(at, stage, low);
+    simd::loops().offsets[2](items, base + low, m, out);
+    return;
+  }
   simd::loops().offsets[width_index(width_)](static_cast<const std::uint8_t*>(data()) + at * width_, base, m, out);
 }
 
 void Narrow::floats(i64 at, i64 m, double* out) const {
+  if (in_bits()) {
+    alignas(64) std::uint32_t stage[kBlock];
+    std::uint32_t low;
+    const std::uint32_t* items = unpack(at, stage, low);
+    simd::loops().decimals[2](items, base_f_ + static_cast<std::int32_t>(low), unit_, m, out);
+    return;
+  }
   const auto* from = static_cast<const std::uint8_t*>(data()) + at * width_;
   if (codes_) {
     const double* value = codes_->floats();
@@ -421,6 +578,7 @@ void Narrow::floats(i64 at, i64 m, double* out) const {
 }
 
 i64 Narrow::integer_at(i64 row) const {
+  if (in_bits()) return static_cast<i64>(static_cast<u64>(base_) + item(row));
   const void* d = data();
   const u64 x = width_ == 1   ? static_cast<const std::uint8_t*>(d)[row]
                 : width_ == 2 ? static_cast<const std::uint16_t*>(d)[row]
@@ -431,6 +589,10 @@ i64 Narrow::integer_at(i64 row) const {
 double Narrow::float_at(i64 row) const {
   const void* d = data();
   if (codes_) return codes_->floats()[static_cast<const std::uint8_t*>(d)[row]];
+  if (in_bits()) {
+    const std::uint32_t x = item(row);
+    return x == kNoNumber ? std::numeric_limits<double>::quiet_NaN() : (base_f_ + static_cast<std::int32_t>(x)) / unit_;
+  }
   const std::int32_t x = width_ == 1   ? static_cast<const std::uint8_t*>(d)[row]
                          : width_ == 2 ? static_cast<const std::uint16_t*>(d)[row]
                                        : static_cast<std::int32_t>(static_cast<const std::uint32_t*>(d)[row]);

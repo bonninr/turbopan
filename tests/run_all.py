@@ -1,14 +1,16 @@
-"""Runs the Python tests against the installed package, as many at a time as
-there are cores (each takes about 1 GB)."""
+"""Runs the Python tests against the installed package, up to eight at a
+time (each takes about 1 GB)."""
 import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+CORES = os.cpu_count() or 1
 JOBS = [("allocator_test.py", {})]
 JOBS += [("fast_numbers_test.py", {}, str(i), "2") for i in range(2)]
-JOBS += [("packs_test.py", env) for env in ({}, {"TURBOPAN_PACKS": "0"})]
+JOBS += [("fast_numbers_test.py", {"TURBOPAN_BITS": "1"}, str(i), "2") for i in range(2)]
+JOBS += [("packs_test.py", env) for env in ({}, {"TURBOPAN_PACKS": "0"}, {"TURBOPAN_BITS": "1"})]
 JOBS += [("pandas_parity_test.py", env, f"{i}/4") for env in ({}, {"TURBOPAN_CLUSTER_ROWS": "1"}) for i in range(4)]
 
 
@@ -22,5 +24,5 @@ def run(job):
     return done.returncode
 
 
-with ThreadPoolExecutor(max(1, min(4, os.cpu_count() or 1))) as pool:
+with ThreadPoolExecutor(min(8, max(min(4, CORES), CORES // 4))) as pool:
     sys.exit(any(list(pool.map(run, JOBS))))

@@ -104,6 +104,15 @@ inline std::uint64_t inside(const std::uint8_t* v, std::uint8_t first, std::uint
   return r;
 }
 
+void unbits(const std::uint8_t* p, int width, std::int64_t n, std::uint32_t* out) {
+  const std::uint32_t mask = (std::uint32_t{1} << width) - 1;
+  for (std::int64_t i = 0; i < n; ++i) {
+    const std::int64_t bit = i * width;
+    std::uint32_t x;
+    std::memcpy(&x, p + bit / 8, sizeof x);
+    out[i] = x >> (bit % 8) & mask;
+  }
+}
 #include "loops.inl"
 
 }  // namespace

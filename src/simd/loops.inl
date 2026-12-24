@@ -6,6 +6,7 @@
 //   keep_items      the filter
 //   keep_eight      the same for eight items and eight bits
 //   inside          one bit per byte, of 64, that lies in a range
+//   unbits          numbers of a few bits each
 //
 // Everything here has internal linkage: the linker must never swap the
 // version for one processor with that for another.
@@ -249,7 +250,7 @@ constexpr Loops table(const char* name) {
           {binary<double, Op::Add>, binary<double, Op::Sub>, binary<double, Op::Mul>, binary<double, Op::Div>, ROW(double)},
           {binary<std::int64_t, Op::Add>, binary<std::int64_t, Op::Sub>, binary<std::int64_t, Op::Mul>, nullptr, ROW(std::int64_t)},
           sum, dot, extreme<true>, extreme<false>, root, isnan32, keep_items, keep_by_bits,
-          WHERE(double), WHERE(std::int64_t), between, bytes_to_bits, WIDTHS(widen), WIDTHS(offsets), WIDTHS(decimals), bins};
+          WHERE(double), WHERE(std::int64_t), between, bytes_to_bits, WIDTHS(widen), WIDTHS(offsets), WIDTHS(decimals), unbits, bins};
 #undef WIDTHS
 #undef WHERE
 #undef ROW

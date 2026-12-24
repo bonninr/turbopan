@@ -63,6 +63,10 @@ class Codes {
 
 // The values of an int64 or float64 column in 1, 2 or 4 bytes each: integers
 // in a small range, decimals like 12.34, or float64 with few distinct values.
+//
+// Bytes that do not fit in the last cache are waited for, so there every block
+// takes only as many bits per value as it needs, where that is a good deal
+// less. In the cache bytes are faster: there is nothing to unpack.
 class Narrow {
  public:
   // Null when no such form fits nearly all blocks.
@@ -71,6 +75,7 @@ class Narrow {
 
   bool integer() const { return integer_; }
   int width() const { return width_; }
+  bool in_bits() const { return !blocks_.empty(); }
   std::int64_t size() const { return n_; }
   // Whether the block at row `at` is in here; if not, read the column.
   bool holds(std::int64_t at) const { return whole_ || fits_[static_cast<std::size_t>(at / kScanBlock)]; }
@@ -78,7 +83,7 @@ class Narrow {
   // Bounds of all values of an int64 column.
   std::int64_t least() const { return least_; }
   std::int64_t most() const { return most_; }
-  std::size_t bytes() const { return (codes_ ? codes_->bytes() : data_.size()) + fits_.size() + sizeof *this; }
+  std::size_t bytes() const { return (codes_ ? codes_->bytes() : data_.size()) + fits_.size() + blocks_.size() * sizeof(Block) + sizeof *this; }
 
   // Rows at to at + m of a block that is held.
   void ints(std::int64_t at, std::int64_t m, std::int64_t* out) const;
@@ -95,11 +100,28 @@ class Narrow {
   template <class U>
   static std::shared_ptr<Narrow> pack(const double* values, std::int64_t n, double base, double unit);
 
+  // A block in bits: `width` for each value less `low`; those that need more
+  // have 0 there and follow, first the values, then their 16-bit places.
+  struct Block {
+    std::int64_t at = 0;  // byte in data_
+    std::uint32_t low = 0;
+    std::uint16_t odd = 0;
+    std::uint8_t width = 0;
+    bool gaps = false;  // 0 stands for NaN
+  };
+  template <class U>
+  void squeeze();
+  static std::shared_ptr<Narrow> finish(std::shared_ptr<Narrow> made);
+  // The block at row `at` as 32-bit items; `low` has to be added to each.
+  const std::uint32_t* unpack(std::int64_t at, std::uint32_t* stage, std::uint32_t& low) const;
+  std::uint32_t item(std::int64_t row) const;
+
   const void* data() const { return codes_ ? codes_->data() : data_.data(); }
 
   std::shared_ptr<const Codes> codes_;  // for few distinct float64 values
   Buffer data_;
   std::vector<std::uint8_t> fits_;
+  std::vector<Block> blocks_;  // none: bytes
   std::int64_t base_ = 0, least_ = 0, most_ = 0, n_ = 0;
   double base_f_ = 0, unit_ = 1;  // value = (base + item) / unit
   int width_ = 0;

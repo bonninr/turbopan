@@ -10,6 +10,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -17,6 +18,7 @@
 #include <numeric>
 #include <optional>
 #include <random>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -27,6 +29,7 @@ using simd::Op;
 namespace {
 
 using i64 = std::int64_t;
+using u64 = std::uint64_t;
 using std::size_t;
 constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 constexpr double kInf = std::numeric_limits<double>::infinity();
@@ -217,6 +220,68 @@ TEST(codes_keep_the_order) {
       if (kind == 0 && n > 5000) CHECK(counts.size() > 100);  // all values take part
     }
   }
+}
+
+// Blocks in bits: every width, rare large values, NaN, sorted values.
+TEST(bits_are_exact) {
+  const char* const before = std::getenv("TURBOPAN_BITS");
+  const std::string kept = before ? before : "";
+  const auto wish = [](const char* how) {
+#ifdef _WIN32
+    _putenv_s("TURBOPAN_BITS", how);
+#else
+    setenv("TURBOPAN_BITS", how, 1);
+#endif
+  };
+  int used = 0;
+  std::mt19937_64 random(5);
+  for (const i64 n : {i64{9}, i64{1024}, i64{70001}}) {
+    for (int width = 9; width <= 31; ++width) {
+      for (int kind = 0; kind < 8; ++kind) {
+        const bool gaps = kind & 1, rare = kind & 2, rising = kind & 4;
+        std::vector<i64> v(static_cast<size_t>(n));
+        std::vector<double> f(v.size());
+        for (size_t i = 0; i < v.size(); ++i) {
+          v[i] = static_cast<i64>(random() & ((u64{1} << width) - 1)) - 5000;
+          if (rising) v[i] = static_cast<i64>(i << width) / n + static_cast<i64>(random() % 5);
+          if (rare && random() % 97) v[i] = static_cast<i64>(random() % 700);
+          f[i] = gaps && random() % 9 == 0 ? std::numeric_limits<double>::quiet_NaN() : static_cast<double>(v[i]) / 100;
+        }
+        wish("1");
+        const auto ints = Narrow::make(v.data(), true, n), floats = Narrow::make(f.data(), false, n);
+        wish("0");
+        const auto bytes = Narrow::make(v.data(), true, n);
+        CHECK(!bytes || !bytes->in_bits());
+        bool right = true;
+        std::vector<i64> w(1024);
+        std::vector<std::uint32_t> o(1024);
+        std::vector<double> x(1024);
+        for (i64 at = 0; at < n; at += kScanBlock) {
+          const i64 m = std::min(kScanBlock, n - at);
+          if (ints && ints->holds(at)) {
+            ints->ints(at, m, w.data());
+            if (ints->whole()) ints->offsets(at, m, ints->least(), o.data());
+            for (i64 i = 0; i < m; ++i) {
+              const i64 want = v[static_cast<size_t>(at + i)];
+              right &= w[static_cast<size_t>(i)] == want && ints->integer_at(at + i) == want;
+              if (ints->whole()) right &= ints->least() + static_cast<i64>(o[static_cast<size_t>(i)]) == want;
+            }
+          }
+          if (floats && floats->holds(at)) {
+            floats->floats(at, m, x.data());
+            for (i64 i = 0; i < m; ++i) {
+              const i64 want = std::bit_cast<i64>(f[static_cast<size_t>(at + i)]);
+              right &= std::bit_cast<i64>(x[static_cast<size_t>(i)]) == want && std::bit_cast<i64>(floats->float_at(at + i)) == want;
+            }
+          }
+        }
+        CHECK(right);
+        used += (ints && ints->in_bits()) + (floats && floats->in_bits());
+      }
+    }
+  }
+  CHECK(used > 200);
+  wish(kept.c_str());
 }
 
 TEST(narrow_columns_are_exact) {

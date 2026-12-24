@@ -2,7 +2,8 @@
 
 A scan waits for memory, so it takes as long as its columns are wide. A column
 that a second scan asks for gets a copy of 1 to 4 bytes per value: "codes" for
-filters, "narrow" for the values. The key column of a merge gets a "lookup"
+filters, "narrow" for the values (in fewer bits still where the copy would
+not fit in the last cache). The key column of a merge gets a "lookup"
 from keys to rows at once.
 
 A copy must not outlive a write to its column. It is made only where pandas
