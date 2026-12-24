@@ -54,12 +54,16 @@ struct Has {
 #endif
 #endif
 
-// The loops for SSE4 and NEON are left out as long as nobody has tested them.
+// Loops that nobody has tested are left out: those for NEON, and those for SSE4
+// as MSVC compiles them.
 const Loops& best() {
 #if defined(TURBOPAN_X86)
   static const Has has;
   if (has.avx512) return kAvx512;
   if (has.avx2) return kAvx2;
+#if defined(__GNUC__)
+  if (has.sse4) return kSse4;
+#endif
 #endif
   return kBasic;
 }

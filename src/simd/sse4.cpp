@@ -1,5 +1,4 @@
-// For x86-64-v2: SSE4.2 and POPCNT. Not tested yet, so only TURBOPAN_SIMD=sse4
-// gets here.
+// For x86-64-v2: SSE4.2 and POPCNT.
 #include <nmmintrin.h>
 
 #include <cstdint>

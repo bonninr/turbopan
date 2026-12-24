@@ -286,7 +286,7 @@ TEST(avx512) { check("avx512"); }
 TEST(in_use) {
   CHECK(loops_named(loops().name) == &loops());
   if (!std::getenv("TURBOPAN_SIMD"))
-    for (const char* untested : {"sse4", "neon"}) CHECK(std::strcmp(loops().name, untested) != 0);
+    for (const char* untested : {"neon"}) CHECK(std::strcmp(loops().name, untested) != 0);
 }
 
 int main() { return test::run_all(); }

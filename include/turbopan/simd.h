@@ -65,7 +65,7 @@ struct Loops {
 };
 
 // Those in use. TURBOPAN_SIMD=basic, avx2 or avx512 asks for a lower one, and
-// sse4 or neon for one that is not tested yet: neither is ever the default.
+// sse4 likewise; neon is for loops that are not tested yet and never the default.
 const Loops& loops();
 
 // Those of one name, or null if the processor or the build lacks them.

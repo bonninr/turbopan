@@ -85,12 +85,14 @@ Single operations without fast mode, 1,000,000 rows (`python bench/bench_dropin.
 | csv strings | 6.37x | 0.47x |
 | geometric mean | 11.99x | 2.82x |
 
+On an Intel Core i3-3220 (2012: 2 cores, 4 threads, SSE4.2 without AVX2) the same operations reach **5.97x** against pandas and **1.96x** against polars in its build for such processors. Highest against pandas: groupby rank 27.3x, str sort 19.0x. Lowest: `a < b` 0.99x, `a + b` 1.26x, `a * 2.5` 1.36x.
+
 ## Limits
 
 - Packed copies take up to 5 more bytes per value of the columns that fast mode reads again, and up to 8 per key of the columns that a merge reads from its right side; `TURBOPAN_PACKS=0` turns them off, `TURBOPAN_BITS=0` keeps whole bytes.
 - Fast mode does work at once while a program holds an array on the memory of the frame.
 - Text columns stored by pyarrow, which pandas uses when pyarrow is installed, run in pandas.
-- The hand-written loops for SSE4.2 and for ARM64 (NEON) are untested and off: `TURBOPAN_SIMD=sse4` or `TURBOPAN_SIMD=neon` turns them on. Without it, processors below AVX2 and ARM run the plain C++ loops.
+- Processors with SSE4.2 but without AVX2 have loops of their own; on Windows only `TURBOPAN_SIMD=sse4` turns them on. The loops for ARM64 (NEON) are untested and off: `TURBOPAN_SIMD=neon` turns them on. Without it, ARM runs the plain C++ loops.
 
 ## Tests
 
