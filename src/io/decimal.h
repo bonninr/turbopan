@@ -279,19 +279,33 @@ inline bool decimal_to_double(std::uint64_t w, std::int64_t q, bool negative, do
   return true;
 }
 
-// Appends the digits at p to w, eight at a time, and returns their end. Reads
-// up to 8 bytes past `end`.
+// The number that 8 ASCII digits less '0' make, the first in the lowest byte.
+inline std::uint32_t eight_digits(std::uint64_t v) {
+  v = v * 10 + (v >> 8);
+  return static_cast<std::uint32_t>(
+      ((v & 0x000000FF000000FFull) * 0x000F424000000064ull + ((v >> 16) & 0x000000FF000000FFull) * 0x0000271000000001ull) >> 32);
+}
+
+// Appends the digits at p to w, eight at a time, and returns their end. The
+// byte at `end` is no digit, and 8 bytes from there can be read.
 inline const char* read_digits(const char* p, const char* end, std::uint64_t& w) {
   if constexpr (std::endian::native == std::endian::little) {
-    while (end - p >= 8) {
+    static constexpr std::uint64_t kTens[] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000};
+    for (;; p += 8) {
       std::uint64_t v;
       std::memcpy(&v, p, 8);
-      if (((v + 0x4646464646464646ull) | (v - 0x3030303030303030ull)) & 0x8080808080808080ull) break;
-      v -= 0x3030303030303030ull;
-      v = v * 10 + (v >> 8);
-      v = ((v & 0x000000FF000000FFull) * 0x000F424000000064ull + ((v >> 16) & 0x000000FF000000FFull) * 0x0000271000000001ull) >> 32;
-      w = w * 100000000 + static_cast<std::uint32_t>(v);
-      p += 8;
+      // The lowest byte marked is the first that is no digit: a carry or a
+      // borrow only reaches the bytes above it.
+      const std::uint64_t other = ((v + 0x4646464646464646ull) | (v - 0x3030303030303030ull)) & 0x8080808080808080ull;
+      if (other == 0) {
+        w = w * 100000000 + eight_digits(v - 0x3030303030303030ull);
+        continue;
+      }
+      const int digits = std::countr_zero(other) / 8;
+      if (digits == 0) return p;
+      // As the last ones of eight, after zeros.
+      w = w * kTens[digits] + eight_digits((v & 0x0F0F0F0F0F0F0F0Full) << (64 - 8 * digits));
+      return p + digits;
     }
   }
   for (; p < end && static_cast<unsigned char>(*p - '0') < 10; ++p) w = w * 10 + static_cast<std::uint64_t>(*p - '0');

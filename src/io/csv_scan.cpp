@@ -226,7 +226,13 @@ Class classify(const char* p, u32 n, i64* i, double* f) {
   const bool negative = *p == '-';
   const char* const digits = p + (negative ? 1 : 0);
   u64 w = 0;
-  const char* q = read_digits(digits, e, w);
+  const char* q;
+  if (digits < e && is_digit(*digits) && digits[1] == '.') {  // most fractions
+    w = static_cast<u64>(*digits - '0');
+    q = digits + 1;
+  } else {
+    q = read_digits(digits, e, w);
+  }
   const i64 whole = q - digits;
   if (q == e && whole > 0) {
     constexpr u64 kMax = static_cast<u64>(std::numeric_limits<i64>::max());
@@ -608,10 +614,61 @@ class TextCollector {
   bool too_long_ = false;
 };
 
+#ifdef TURBOPAN_CSV_SSE2
+// tokenize() for plain lines: no quotes or carriage returns, and `width` fields
+// in every row. False when there is anything else.
+bool tokenize_plain(const char* p, const char* end, char delimiter, std::size_t width, i64 rows,
+                    std::vector<Token>& tokens) {
+  tokens.resize(static_cast<std::size_t>(rows) * width);
+  const __m128i d = _mm_set1_epi8(delimiter), q = _mm_set1_epi8('"'), n = _mm_set1_epi8('\n'), r = _mm_set1_epi8('\r');
+  const auto stride = static_cast<std::size_t>(rows);
+  Token* const out = tokens.data();
+  const char* start = p;
+  std::size_t row = 0, column = 0;
+  const auto blank = [&](const char* at) { return (*at == ' ' || *at == '\t') && *at != delimiter; };
+  if (p >= end || blank(p) || end - p > kMaxField) return false;
+  // A last line without an end finds one in the padding.
+  for (const char* block = p; start < end; block += 64) {
+    u64 fields = 0, lines = 0;
+    int bad = 0;
+    for (int k = 0; k < 4; ++k) {
+      if (k > 0 && block + 16 * k >= end + 1) break;
+      const __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 16 * k));
+      const __m128i line = _mm_cmpeq_epi8(x, n);
+      const __m128i odd = _mm_or_si128(_mm_cmpeq_epi8(x, q), _mm_cmpeq_epi8(x, r));
+      fields |= static_cast<u64>(static_cast<u32>(_mm_movemask_epi8(_mm_or_si128(line, _mm_cmpeq_epi8(x, d))))) << (16 * k);
+      lines |= static_cast<u64>(static_cast<u32>(_mm_movemask_epi8(line))) << (16 * k);
+      bad |= _mm_movemask_epi8(odd);
+    }
+    if (bad) return false;
+    for (; fields != 0; fields &= fields - 1) {
+      const int at = std::countr_zero(fields);
+      const char* const stop = block + at;
+      if (column >= width || row >= stride) return false;
+      out[column * stride + row] = {start, static_cast<u32>(stop - start), false};
+      start = stop + 1;
+      if (!((lines >> at) & 1)) {
+        ++column;
+        continue;
+      }
+      if (column + 1 != width || (width == 1 && stop == out[row].data)) return false;
+      column = 0;
+      ++row;
+      if (start >= end) break;
+      if (blank(start)) return false;
+    }
+  }
+  return row == stride;
+}
+#endif
+
 // Fields of every row in [p, end), row by row.
 // Column by column: field c of row r is tokens[c * rows + r].
 const char* tokenize(const char* p, const char* end, char delimiter, std::size_t width, i64 rows,
                      std::vector<Token>& tokens) {
+#ifdef TURBOPAN_CSV_SSE2
+  if (tokenize_plain(p, end, delimiter, width, rows, tokens)) return nullptr;
+#endif
   Scan s{p, end, delimiter};
   tokens.resize(static_cast<std::size_t>(rows) * width);
   const auto stride = static_cast<std::size_t>(rows);
