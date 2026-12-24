@@ -6,22 +6,23 @@ it, copying it and adding columns stay lazy; a column is gathered when it is
 read, and everything else (any use of ``blocks``) gathers the rest and turns
 the object into the ordinary pandas manager it stands for.
 
-Row numbers are put off too: a filter is kept as its mask, and a sort as the
-sort still to do. The index of such a frame is made when it is asked for.
+Row numbers are put off too (rows.py): a comparison is kept as its condition, a
+filter as its conditions, and a sort as the sort still to do. The index of such
+a frame is made when it is asked for.
 
 Arithmetic on float columns is put off in the same way: a chain of operations
 becomes one _Expression, computed block by block in cache when its values are
-read. A reduction or a grouped one reads the source columns through the mask
-and the arithmetic in one pass (kernels.scan, kernels.group_scan), and does
-without the order of the rows where it makes no difference.
+read. A reduction or a grouped one evaluates the conditions and the arithmetic
+over the source columns in one pass (kernels.scan_totals, kernels.scan_groups),
+and does without the order of the rows where it makes no difference.
 
 The sources are held as views that count as references, so pandas'
-copy-on-write keeps later writes out of them.
+copy-on-write keeps later writes out of them; memory.py deals with arrays that
+a program holds.
 """
 from __future__ import annotations
 
 import sys
-import threading
 
 import numpy as np
 from pandas._libs import internals as libinternals
@@ -33,17 +34,21 @@ from pandas.core.indexers import maybe_convert_indices
 from pandas.core.internals.blocks import ensure_block_shape, new_block_2d
 from pandas.core.internals.managers import BaseBlockManager, BlockManager, SingleBlockManager
 
+from . import memory, packs
 from ._core import kernels
+from .rows import LOCK as _LOCK
+from .rows import (
+    Cell, Kept, Mask, Misses, PendingIndex, Reader, Rows, Sort, index_at, is_default, made_index, take_index,
+)  # fmt: skip
 
 __all__ = [
-    "LazyBlockManager", "LazySingleManager", "beside", "combine", "compare", "filter_rows", "gather", "group_by",
-    "pick_rows", "reduce", "same_rows", "sort_rows", "take_index", "whole_pieces",
+    "LazyBlockManager", "LazySingleManager", "beside", "combine", "compare", "filter_rows", "gather", "from_parts",
+    "group_by", "join_columns", "pick_rows", "same_rows", "sort_rows", "take_index", "totals", "whole_pieces",
 ]  # fmt: skip
 
 MIN_ROWS = 50_000  # smaller results are made at once
 KEEP_SHARE = 16  # and so are results this many times smaller than their source, which they would keep alive
 
-_LOCK = threading.RLock()
 _NO_ROW = np.array(-1, dtype=np.int64)
 
 _blocks_slot = libinternals.BlockManager.blocks
@@ -60,123 +65,16 @@ def _is_numeric(values) -> bool:
     )
 
 
-# ---------------------------------------------------------------------------
-# Rows and indexes that are not made yet
-# ---------------------------------------------------------------------------
-class _Rows:
-    """Row numbers into a source: an array, the rows that a mask keeps, or
-    `before` (_Rows, or None for all rows) in the order of a sort to be done."""
-
-    __slots__ = ("size", "mask", "before", "sort", "_array", "_held")
-
-    def __init__(self, size, array=None, mask=None, before=None, sort=None, held=None):
-        self._held = held  # the block the mask belongs to, if shared
-        self.size, self._array, self.mask, self.before, self.sort = size, array, mask, before, sort
-
-    def array(self):
-        with _LOCK:
-            if self._array is None:
-                if self.sort is None:
-                    self._array = kernels.nonzero(self.mask)
-                else:
-                    order = self.sort.order()
-                    self._array = order if self.before is None else kernels.take(self.before.array(), order, None)[1]
-            return self._array
-
-    def in_any_order(self):
-        rows = self
-        while rows is not None and rows.sort is not None:
-            rows = rows.before
-        return rows
-
-
-class _Sort:
-    """The stable sort of a frame by one column. `keys()` gives its values."""
-
-    __slots__ = ("keys", "ascending", "last", "frame", "_order")
-
-    def __init__(self, keys, ascending, last, frame):
-        self.keys, self.ascending, self.last = keys, ascending, last  # last: where missing keys go
-        self.frame = frame  # a lazy manager of the frame before the sort
-        self._order = None
-
-    def order(self):
-        from pandas.core.sorting import nargsort
-
-        with _LOCK:
-            if self._order is None:
-                position = "last" if self.last else "first"
-                order = nargsort(self.keys(), kind="stable", ascending=self.ascending, na_position=position)
-                self._order = np.ascontiguousarray(order, dtype=np.int64)
-            return self._order
-
-    def first(self, k):
-        """The first k of order(), found without sorting everything when a
-        sample tells which keys they can be."""
-        from pandas.core.sorting import nargsort
-
-        keys = self.keys()
-        n = len(keys)
-        if self._order is None and self.last and k * 32 <= n:
-            sample = keys[:: max(1, n // 8192)]
-            if keys.dtype.kind == "f":
-                sample = sample[sample == sample]
-            share = (k / n * 1.5) + 8 / 8192  # generous: too few candidates cost a full sort
-            at = int(share * len(sample)) + 4
-            if at < len(sample):
-                at = at if self.ascending else len(sample) - 1 - at
-                bound = np.partition(sample, at)[at]
-                found = kernels.within(keys, np.array(bound, dtype=keys.dtype), not self.ascending)
-                if len(found) >= k:
-                    order = nargsort(keys[found], kind="stable", ascending=self.ascending, na_position="last")
-                    return found[order[:k]]
-        return self.order()[:k]
-
-
-def take_index(index, rows):
-    """index.take(rows) for in-range int64 rows that the caller owns.
-
-    A RangeIndex from 0 by 1 holds its positions: RangeIndex.take would check
-    the bounds and copy rows before the same _shallow_copy.
-    """
-    from pandas import RangeIndex
-
-    if type(index) is RangeIndex and index.start == 0 and index.step == 1 and len(rows):
-        return index._shallow_copy(rows, name=index.name)
-    return index.take(rows)
-
-
-class _PendingIndex:
-    """index[rows()], made when somebody asks for the index."""
-
-    __slots__ = ("size", "_index", "_rows", "_made")
-
-    def __init__(self, size, index, rows):
-        self.size, self._index, self._rows, self._made = size, index, rows, None
-
-    def __len__(self):
-        return self.size
-
-    def get(self):
-        with _LOCK:
-            if self._made is None:
-                self._made = take_index(_made_index(self._index), self._rows())
-                self._index = self._rows = None
-            return self._made
-
-    def view(self):  # as an Index: its own object once made
-        return self
-
-
-def _made_index(index):
-    return index.get().view() if type(index) is _PendingIndex else index
-
-
 def _raw_axes(manager):
-    """The axes; the index may be a _PendingIndex."""
+    """The axes; the index may be a PendingIndex."""
     if type(manager) is LazyBlockManager:
         return _axes_slot.__get__(manager)
     return manager._raw if type(manager) is LazySingleManager else manager.axes
+
+
+def is_long(manager) -> bool:
+    """Whether to put work off, without counting the rows of a filter."""
+    return type(manager) in (LazyBlockManager, LazySingleManager) or manager.shape[-1] >= MIN_ROWS
 
 
 def same_rows(a, b):
@@ -184,7 +82,7 @@ def same_rows(a, b):
     x, y = _raw_axes(a)[-1], _raw_axes(b)[-1]
     if x is y:
         return True
-    x, y = (i._made if type(i) is _PendingIndex else i for i in (x, y))
+    x, y = (i.made if type(i) is PendingIndex else i for i in (x, y))
     return x is not None and y is not None and (x is y or x.is_(y))
 
 
@@ -206,11 +104,11 @@ def _filter_objects(values, mask):
 
 
 def gather(pieces, rows, missing):
-    """The blocks (block, placement) at `rows` (an array or _Rows), all numeric
+    """The blocks (block, placement) at `rows` (an array or Rows), all numeric
     ones in one pass, or None. A row of -1 is a missing one if `missing`.
     8-byte columns stream through a filter without its row numbers."""
-    rows = rows if type(rows) is _Rows else _Rows(len(rows), rows)
-    mask = rows.mask
+    rows = rows if type(rows) is Rows else Rows(link=rows)
+    mask = rows.mask()
     plain, fills, streamed = [], [], {}
     for k, (block, _) in enumerate(pieces):
         if block.dtype == np.void:
@@ -248,7 +146,7 @@ def gather(pieces, rows, missing):
 # ---------------------------------------------------------------------------
 class _Part:
     """Neighbouring columns with one source: columns `cols` of `manager` at
-    `rows` (_Rows, or None: as they are, a copy of them if `own`)."""
+    `rows` (Rows, or None: as they are, a copy of them if `own`)."""
 
     __slots__ = ("manager", "cols", "rows", "missing", "own")
 
@@ -256,14 +154,14 @@ class _Part:
         self.manager = manager  # a private view
         self.cols = cols  # int64 positions
         self.rows = rows
-        self.missing = missing  # whether rows holds, or held before a later pick, a -1
+        self.missing = missing  # whether rows holds, or held before a later pick, a -1: a bool or Misses
         self.own = own
 
     def with_cols(self, cols):
         return _Part(self.manager, cols, self.rows, self.missing, self.own)
 
     def at(self, rows, missing, done):
-        """The part at `rows` (_Rows) of itself; None if one is out of bounds.
+        """The part at `rows` (Rows) of itself; None if one is out of bounds.
         `done` remembers the row numbers that other parts combined."""
         if self.rows is not None:
             if self.missing and any(self.dtype(i) is None for i in range(len(self.cols))):
@@ -273,35 +171,37 @@ class _Part:
                 status, array = kernels.take(self.rows.array(), rows.array(), _NO_ROW if missing else None)
                 if status == 2:
                     return None
-                found = done[id(self.rows)] = _Rows(rows.size, array)
+                found = done[id(self.rows)] = Rows(link=array)
             rows, missing = found, missing or self.missing
         return _Part(self.manager, self.cols, rows, missing)
 
-    def sorted(self, sort, size, done):
+    def sorted(self, sort, done):
         """The part in the order of a sort still to do."""
         found = done.get(id(self.rows))
         if found is None:
-            found = done[id(self.rows)] = _Rows(size, before=self.rows, sort=sort)
+            found = done[id(self.rows)] = Rows(before=self.rows, sort=sort)
         return _Part(self.manager, self.cols, found, self.missing)
 
     def copy(self):
         return _Part(self.manager, self.cols, self.rows, self.missing, True)
 
+    def block(self, i):
+        return self.manager.blocks[self.manager.blknos[self.cols[i]]]
+
     def input(self, i):
-        """Column i as (source values, _Rows or None), or None if a scan
-        cannot read it."""
-        manager, col = self.manager, self.cols[i]
-        block = manager.blocks[manager.blknos[col]]
-        if (block.dtype != _FLOAT and block.dtype != _INT) or (self.missing and block.dtype == _INT):
+        """Column i as (a Cell of all source rows, Rows or None), or None if a
+        scan cannot read it."""
+        block = self.block(i)
+        if block.dtype != _FLOAT and block.dtype != _INT:
             return None
-        values = block.values[manager.blklocs[col]]
-        return (values, self.rows) if values.flags.c_contiguous else None
+        cell = Cell(block, self.manager.blklocs[self.cols[i]], None, block.dtype == _INT and bool(self.missing))
+        return (cell, self.rows) if cell.values.flags.c_contiguous else None
 
     def dtype(self, i):
         """The dtype of column i as made, or None when only making it tells."""
         block = self.manager.blocks[self.manager.blknos[self.cols[i]]]
         dtype = block.dtype
-        if not self.missing:
+        if dtype == _FLOAT or not self.missing:  # what is missing may still have to be looked up
             return dtype
         if isinstance(dtype, np.dtype):
             return maybe_promote(dtype, block.fill_value)[0]
@@ -338,7 +238,7 @@ class _Part:
 
     def make(self, start, skip=()):
         pieces = self.pieces(start, skip)
-        if self.rows is None:
+        if self.rows is None or (pieces and not self.missing and self.rows.whole()):
             if self.own:
                 return [b.make_block_same_class(b.values.copy(), placement) for b, placement in pieces]
             return [b.make_block_same_class(b.values, placement, refs=b.refs) for b, placement in pieces]
@@ -375,8 +275,8 @@ class _Held:
     def at(self, rows, missing, done):
         return self._part().at(rows, missing, done)
 
-    def sorted(self, sort, size, done):
-        return self._part().sorted(sort, size, done)
+    def sorted(self, sort, done):
+        return self._part().sorted(sort, done)
 
     def copy(self):
         return self._part().copy()
@@ -423,7 +323,7 @@ class _Column:
 class _Frame:
     """What the lazy managers of one frame share."""
 
-    __slots__ = ("parts", "starts", "width", "columns", "blocks", "_numbers")
+    __slots__ = ("parts", "starts", "width", "columns", "blocks", "_numbers", "__weakref__")
 
     def __init__(self, parts):
         self.parts = [p for p in parts if len(p.cols)]
@@ -435,6 +335,8 @@ class _Frame:
         self.columns = {}
         self.blocks = None  # once made
         self._numbers = None
+        if any(type(p) is _Part and (p.rows is not None or p.own) for p in self.parts):
+            memory.wait(self)
 
     def where(self, i):
         for part, start in zip(reversed(self.parts), reversed(self.starts)):
@@ -477,6 +379,14 @@ class _Frame:
                 self.blocks = tuple(blocks)
                 self.parts = self.columns = None
             return self.blocks
+
+    def reads(self, refs):
+        return self.blocks is None and any(
+            type(p) is _Part and (p.rows is not None or p.own) and any(b.refs is refs for b in p.manager.blocks)
+            for p in self.parts
+        )
+
+    finish = make
 
     def numbers(self):
         """blknos and blklocs of the made blocks."""
@@ -579,8 +489,8 @@ class LazyBlockManager(BlockManager):
     @property
     def axes(self):
         axes = _axes_slot.__get__(self)
-        if type(axes[1]) is _PendingIndex:
-            axes[1] = _made_index(axes[1])
+        if type(axes[1]) is PendingIndex:
+            axes[1] = made_index(axes[1])
         return axes
 
     @axes.setter
@@ -742,24 +652,23 @@ class LazyBlockManager(BlockManager):
         state, index = self._state, _raw_axes(self)[1]
         if state.blocks is not None or state.columns or not state.parts:
             return None
-        sorts = {id(p.rows.sort) if p.rows is not None else None: p.rows for p in state.parts}
-        if len(sorts) != 1 or None in sorts:
+        rows = state.parts[0].rows
+        if rows is None or rows.sort is None or rows._array is not None:
             return None
-        (rows,) = sorts.values()
-        if rows.sort is None or rows._array is not None:
+        if any(p.rows is None or p.rows.sort is not rows.sort for p in state.parts):
             return None
         before = rows.sort.frame
-        if len(before.items) != state.width or type(index) is not _PendingIndex and not _is_default(index):
+        if len(before.items) != state.width or type(index) is not PendingIndex and not is_default(index):
             return None
         picked = rows.sort.first(k)
-        if _is_default(index):
+        if is_default(index):
             labels = _any_index(k)
         else:
-            labels = take_index(_made_index(_raw_axes(before)[1]), picked)
+            labels = take_index(made_index(_raw_axes(before)[1]), picked)
         parts, done = [], {}
         for part in state.parts:
             part = _Part(part.manager, part.cols, part.rows.before, part.missing)
-            parts.append(part.at(_Rows(k, picked), False, done))
+            parts.append(part.at(Rows(link=picked), False, done))
         if None in parts:
             return None
         found = _lazy(_Frame(parts), [self.items.view(), labels])
@@ -845,12 +754,6 @@ def _lazy_single(column, index):
     return manager
 
 
-def _is_default(index):
-    from pandas import RangeIndex
-
-    return type(index) is RangeIndex and index.start == 0 and index.step == 1 and index.name is None
-
-
 class LazySingleManager(SingleBlockManager):
     """A SingleBlockManager whose block is made on first use."""
 
@@ -862,7 +765,7 @@ class LazySingleManager(SingleBlockManager):
     @property
     def blocks(self):
         with _LOCK:
-            if type(self) is LazySingleManager and type(self._raw[0]) is _PendingIndex:
+            if type(self) is LazySingleManager and type(self._raw[0]) is PendingIndex:
                 if self._made is None:
                     self._made = (self._column.make_1d(),)
                 return self._made
@@ -876,8 +779,8 @@ class LazySingleManager(SingleBlockManager):
 
     @property
     def axes(self):
-        if type(self._raw[0]) is _PendingIndex:
-            self._raw[0] = _made_index(self._raw[0])
+        if type(self._raw[0]) is PendingIndex:
+            self._raw[0] = made_index(self._raw[0])
         return self._raw
 
     @axes.setter
@@ -935,12 +838,19 @@ class _Expression:
     inputs, then the scalars, then the earlier steps. An input is a 1-D block
     or a _Column."""
 
-    __slots__ = ("inputs", "scalars", "steps", "dtype", "block", "readers")
+    __slots__ = ("inputs", "scalars", "steps", "dtype", "block", "readers", "__weakref__")
 
     def __init__(self, inputs, scalars, steps, dtype=_FLOAT):
         self.inputs, self.scalars, self.steps, self.dtype = inputs, scalars, steps, dtype
         self.block = None
         self.readers = 0  # who computed it, or a larger expression with it, without keeping it
+        memory.wait(self)
+
+    def reads(self, refs):
+        return self.block is None and any(_is_on(x, refs) for x in self.inputs)
+
+    def finish(self):
+        self.make_1d()
 
     def numbered(self):
         first = len(self.inputs), len(self.inputs) + len(self.scalars)
@@ -948,7 +858,7 @@ class _Expression:
 
     def run(self):
         columns, steps = [_input_values(x) for x in self.inputs], self.numbered()
-        found = kernels.evaluate((columns, [None] * len(columns), self.scalars, steps))
+        found = kernels.evaluate((tuple([(v, None, None, -1) for v in columns]), self.scalars, steps), len(columns[0]))
         if found is None:  # no kernel for this processor
             values = [*columns, *self.scalars]
             with np.errstate(all="ignore"):
@@ -965,6 +875,16 @@ class _Expression:
                 self.inputs = self.scalars = self.steps = None
             block = self.block
         return type(block)(block.values, placement=block.mgr_locs, ndim=1, refs=block.refs)
+
+
+def _is_on(x, refs):
+    """Whether an input reads the memory that `refs` counts for."""
+    if type(x) is not _Column:
+        return x.refs is refs
+    if x.block is not None:
+        return x.block.refs is refs
+    place = x.source()
+    return place is not None and type(place[0]) is _Part and place[0].block(place[1]).refs is refs
 
 
 def _number(operand, columns, scalars):
@@ -996,10 +916,10 @@ def _operand(manager):
             return column.make_1d()  # the second reader: better kept
         return column if column.dtype == _FLOAT or column.dtype == _INT else None
     block = manager._block
-    values = block.values
-    if type(values) is not np.ndarray or (values.dtype != _FLOAT and values.dtype != _INT):
+    if (block.dtype != _FLOAT and block.dtype != _INT) or not memory.safe(block):  # before `values` counts as well
         return None
-    if not values.flags.c_contiguous:
+    values = block.values
+    if type(values) is not np.ndarray or not values.flags.c_contiguous:
         return None
     return type(block)(values, placement=block.mgr_locs, ndim=1, refs=block.refs)
 
@@ -1056,142 +976,206 @@ def combine(op, left, right, index):
     return None if expression is None else _lazy_single(expression, index)
 
 
-def _pending(manager):
-    if type(manager) is not LazySingleManager:
-        return None
-    column = manager._column
-    return column if type(column) is _Expression and column.block is None and not column.readers else None
-
-
 def compare(op, left, right):
-    """`left op right` where `left` is a column not made yet: a bool array, or
-    a manager when it is a filtered frame's; None to compare as usual."""
-    if type(left) is not LazySingleManager:
-        return None
-    column = left._column
-    if type(column) is _Column and type(right) in (int, float):
-        scan = _scan_of([column], in_any_order=False)
-        if scan is not None and scan.mask is not None and not scan.expressions[0][3]:
-            values = scan.expressions[0][0][0]
-            if type(right) is int or values.dtype == _FLOAT:
-                full = kernels.elementwise(op, values, np.array(right, dtype=values.dtype))
-                return None if full is None else _lazy_single(_Flags(full, scan.rows), _raw_axes(left)[0].view())
-    if type(right) is int:
+    """A manager for `left op right`, found when read; None to compare as
+    usual. Sides as for combine; an int is compared exactly with integers."""
+    if type(right) in (int, float):
+        if type(left) is LazySingleManager:
+            scan = _scan_of([left._column])
+        else:
+            block = _operand(left)
+            scan = None if block is None else _Scan(None, len(block.values), [([Cell(block, 0)], [], [])])
+        if scan is None:
+            return None
+        cells, _, steps = scan.expressions[0]
+        if not steps and not cells[0].as_float:
+            bound = right if cells[0].block.dtype == _INT else float(right)
+            return _flags_manager(scan, ("compare", cells[0], op, bound), left)
         right = float(right)
-    if _pending(left) is None and not (type(column) is _Column and column.dtype == _FLOAT):
-        return None
-    if _pending(left) is None and column.source() is None:
-        return None
     expression = _join(op, (left, right), _BOOL)
-    if expression is None:
-        return None
-    scan = _scan_of([expression], in_any_order=False)
-    if scan is not None and scan.mask is not None:
-        full = kernels.evaluate(scan.expressions[0])
-        if full is not None:
-            return _lazy_single(_Flags(full, scan.rows), _raw_axes(left)[0].view())
-    return expression.run()
+    scan = None if expression is None else _scan_of([expression])
+    return None if scan is None else _flags_manager(scan, ("test", *scan.expressions[0]), left)
+
+
+def _flags_manager(scan, condition, like):
+    flags = _Flags(scan.kept, scan.n, ((condition,), [0]))
+    return _lazy_single(flags, _raw_axes(like)[-1].view())
 
 
 class _Flags:
-    """A bool column of a filtered frame, known for every row of the source."""
+    """A bool column that is a clause (see Kept) over n source rows, for those
+    that `kept` keeps (None: all)."""
 
-    __slots__ = ("full", "rows", "block")
+    __slots__ = ("kept", "n", "test", "block")
     dtype = _BOOL
 
-    def __init__(self, full, rows):
-        self.full, self.rows, self.block = full, rows, None
+    def __init__(self, kept, n, clause):
+        self.kept, self.n, self.block = kept, n, None
+        joins = () if kept is None else [(key, table, False) for key, table, _ in kept.joins]
+        self.test = Kept(n, (clause,), joins)
+
+    @property
+    def clause(self):
+        return self.test.clauses[0]
+
+    def count(self):
+        """(how many are true, how many there are)"""
+        if self.kept is None:
+            return self.test.size, self.n
+        return _narrowed(self.kept, self.n, self.clause).size, self.kept.size
 
     def make_1d(self):
         with _LOCK:
             if self.block is None:
-                self.block = _block_1d(self.full[self.rows.mask])
+                values = self.test.mask()
+                if self.kept is not None:
+                    values = values[self.kept.mask()]
+                self.block = _block_1d(values)
+                self.test = self.kept = None  # the values may change from here on
             block = self.block
         return type(block)(block.values, placement=block.mgr_locs, ndim=1, refs=block.refs)
 
 
-def join_flags(op, left, right):
-    """A manager for `left & right` (op 0) or `left | right` (op 1) of two
-    comparisons on one filtered frame, or None."""
-    a, b = _flags(left), _flags(right)
-    if a is None or b is None or a.rows is not b.rows or not same_rows(left, right):
-        return None
-    full = (np.logical_or if op else np.logical_and)(a.full, b.full)
-    return _lazy_single(_Flags(full, a.rows), _raw_axes(left)[0].view())
+def _narrowed(kept, n, clause):
+    """The rows of `kept` (None: all n) that pass one more clause."""
+    if kept is None:
+        return Kept(n, (clause,))
+    if kept._mask is None:
+        return Kept(n, (*kept.clauses, clause), kept.joins)
+    joins = [(key, table, False) for key, table, _ in kept.joins]
+    return Kept(n, ((((("mask", Mask(kept._mask)),), [0]), clause)), joins)
 
 
-def _flags(manager):
+def _pending_flags(manager):
     if type(manager) is not LazySingleManager or type(manager._column) is not _Flags:
         return None
-    return manager._column if manager._made is None else None
+    return manager._column if manager._made is None and manager._column.block is None else None
+
+
+MAX_CONDITIONS = 8
+
+
+def join_flags(op, left, right):
+    """A manager for `left & right` (op 0) or `left | right` (op 1) of two
+    comparisons on the same rows, or None."""
+    a, b = _pending_flags(left), _pending_flags(right)
+    if a is None or b is None or a.kept is not b.kept or a.n != b.n:
+        return None
+    (some, one), (more, other) = a.clause, b.clause
+    if len(some) + len(more) > MAX_CONDITIONS:
+        return None
+    program = [*one, *(x + len(some) if x >= 0 else x for x in other), -2 if op else -1]
+    return _lazy_single(_Flags(a.kept, a.n, (some + more, program)), _raw_axes(left)[0].view())
+
+
+def invert_flags(manager):
+    """A manager for `~column` of a comparison, or None."""
+    flags = _pending_flags(manager)
+    if flags is None:
+        return None
+    conditions, program = flags.clause
+    return _lazy_single(_Flags(flags.kept, flags.n, (conditions, [*program, -3])), _raw_axes(manager)[0].view())
 
 
 # ---------------------------------------------------------------------------
 # Scans
 # ---------------------------------------------------------------------------
 class _Scan:
-    """Expressions as kernels take them, over the rows of one mask (None: all).
-    `rows` is what the mask stands for."""
+    """Expressions (cells, scalars, steps) over the rows of `kept`, or all n.
+    `sort`: the order that the rows are really in, by the last expression."""
 
-    __slots__ = ("expressions", "mask", "rows")
+    __slots__ = ("kept", "n", "expressions", "sort")
 
-    def __init__(self, expressions, mask, rows):
-        self.expressions, self.mask, self.rows = expressions, mask, rows
+    def __init__(self, kept, n, expressions, sort=None):
+        self.kept, self.n, self.expressions, self.sort = kept, n, expressions, sort
+
+    def rows(self, reader):
+        return (self.n, (), ()) if self.kept is None else self.kept.scan(reader)
 
 
 def _input(x):
-    """(source values, _Rows or None) of an _Expression's input, or None."""
+    """(Cell, Rows or None) of an _Expression's input, or None."""
     if type(x) is _Column:
         place = x.source()
         if place is not None:
             part, i = place
-            if type(part) is _Held:
-                return _input(part.column) if type(part.column) is _Column else (_input_values(x), None)
-            return part.input(i)
-    return _input_values(x), None
+            if type(part) is not _Held:
+                return part.input(i)
+            if type(part.column) is _Column:
+                return _input(part.column)
+        x = x.make_1d()
+    if not x.values.flags.c_contiguous:
+        x = _block_1d(np.ascontiguousarray(x.values))
+    return Cell(x, 0), None
 
 
-def _scan_of(columns, in_any_order):
-    """The columns (_Column or _Expression) as one _Scan of their sources."""
-    found = []
-    for column in columns:
-        while type(column) is _Column:
-            place = column.source()
-            if place is None or type(place[0]) is not _Held:
-                break
-            column = place[0].column
-        if type(column) is _Expression and column.block is None and not column.readers:
-            found.append(([_input(x) for x in column.inputs], column.scalars, column.numbered()))
-        elif type(column) is _Column and column.dtype in (_FLOAT, _INT) and not column.readers:
-            found.append(([_input(column)], [], []))
-        elif type(column) is _Expression or (type(column) is _Column and column.dtype in (_FLOAT, _INT)):
-            values = column.make_1d().values  # read before: worth keeping
-            if not values.flags.c_contiguous:
-                return None
-            found.append(([(values, None)], [], []))
-        else:
-            return None
-    inputs = [x for each, _, _ in found for x in each]
-    if any(x is None for x in inputs):
+def _parsed(column):
+    """A _Column or _Expression as (inputs, scalars, steps), or None."""
+    while type(column) is _Column:
+        place = column.source()
+        if place is None or type(place[0]) is not _Held:
+            break
+        column = place[0].column
+    if type(column) is _Expression and column.block is None and not column.readers:
+        found = [_input(x) for x in column.inputs], column.scalars, column.numbered()
+    elif type(column) is _Column and column.dtype in (_FLOAT, _INT) and not column.readers:
+        found = [_input(column)], [], []
+    elif type(column) is _Expression or (type(column) is _Column and column.dtype in (_FLOAT, _INT)):
+        found = [_input(column.make_1d())], [], []  # read before: worth keeping
+    else:
         return None
-    rows = {id(r): r for _, r in inputs}
-    if len(rows) == 1:
-        (only,) = rows.values()
-        if only is not None and in_any_order:
-            only = only.in_any_order()
-        if only is None or only.mask is not None:
-            mask = None if only is None else only.mask
-            return _Scan([([v for v, _ in x], [None] * len(x), c, t) for x, c, t in found], mask, only)
-        inputs = [(v, only) for v, _ in inputs]
-        found = [([(v, only) for v, _ in x], c, t) for x, c, t in found]
-    return _Scan(
-        [([v for v, _ in x], [None if r is None else r.array() for _, r in x], c, t) for x, c, t in found], None, None
-    )
+    return None if any(x is None for x in found[0]) else found
 
 
-def _was_read(columns):
-    for column in columns:
-        column.readers += 1
+def _common_sort(rows):
+    """The sort that all of the rows still wait for, or None."""
+    sorts = {None if r is None else r.sort for r in rows.values()}
+    return sorts.pop() if len(sorts) == 1 else None
+
+
+def _scan_of(columns, any_order=False, ends=False):
+    """The columns (_Column or _Expression) as one _Scan of their sources.
+    With `any_order` the order of the rows makes no difference; with `ends` a
+    sort still to do goes into the scan."""
+    found = [_parsed(column) for column in columns]
+    if None in found:
+        return None
+    rows = {id(r): r for inputs, _, _ in found for _, r in inputs}  # as they are now -> as they are read
+    sort = _common_sort(rows)
+    if ends and sort is not None and sort.last and sort._order is None:
+        order = _parsed(sort.column)
+        if order is None:
+            return None
+        rows = {key: r.before for key, r in rows.items()}
+        rows.update({id(r): r for _, r in order[0]})
+        found.append(order)
+    else:
+        while any_order and sort is not None:
+            rows = {key: r.before for key, r in rows.items()}
+            sort = _common_sort(rows)
+        sort = None
+    kept, links = _aligned(rows)
+    expressions = [
+        ([Cell(c.block, c.place, links[id(r)], c.as_float) for c, r in inputs], scalars, steps)
+        for inputs, scalars, steps in found
+    ]
+    if kept is not None:
+        return _Scan(kept, kept.n, expressions, sort)
+    cell = expressions[0][0][0]
+    n = cell.block.values.shape[-1] if cell.rows is None else len(cell.rows)
+    return _Scan(None, n, expressions, sort)
+
+
+def _aligned(rows):
+    """(kept, {key: link}) for {key: Rows or None} of columns side by side: the
+    one filter they share, or None and the row numbers of each."""
+    kept = {None if r is None else r.kept for r in rows.values()}
+    if len(kept) == 1 and all(r is None or r.sort is None for r in rows.values()):
+        (only,) = kept
+        links = {key: None if r is None else r.link for key, r in rows.items()}
+        if not any(type(link) is int for link in links.values()) or only.joins:
+            return only, links
+    return None, {key: None if r is None else r.array() for key, r in rows.items()}
 
 
 def _scannable(column):
@@ -1201,36 +1185,57 @@ def _scannable(column):
     return type(column) is _Column and not column.readers and column.source() is not None
 
 
-def reduce(how, column):
-    """(value, valid count) of "sum", "min" or "max" of a pending column, or
+def totals(how, columns):
+    """[(value, valid count)] of "sum", "min" or "max" of pending columns, or
     None. The value is an int for int64."""
-    if not _scannable(column):
+    if not all(_scannable(column) for column in columns):
         return None
-    scan = _scan_of([column], in_any_order=True)
+    scan = _scan_of(columns, any_order=True)
     if scan is None:
         return None
-    found = kernels.scan(how, scan.expressions[0], scan.mask)
+    reader = Reader()
+    rows = scan.rows(reader)
+    found = kernels.scan_totals(rows, [(reader.expression(*e), how) for e in scan.expressions])
     if found is not None:
-        _was_read([column])
+        for column in columns:
+            column.readers += 1
     return found
+
+
+def _lone(expression):
+    """The cell of an expression that is a column as it is, or None."""
+    cells, _, steps = expression
+    return None if steps or cells[0].as_float else cells[0]
 
 
 def group_by(how, manager, key, columns):
     """(keys, values per column) of a lazy frame grouped by its column number
-    `key`: "sum", "mean", "min" or "max" of `columns`; None if a scan does not do it."""
+    `key`: "sum", "mean", "min", "max", "first" or "last" of `columns`; None if
+    a scan does not do it."""
     state = manager._state
     if state.blocks is not None:
         return None
     wanted = [state.column(i) for i in (key, *columns)]
     if wanted[0].dtype != _INT or any(c.dtype not in (_FLOAT, _INT) for c in wanted):
         return None
-    scan = _scan_of(wanted, in_any_order=True)
+    ends = how in ("first", "last")
+    scan = _scan_of(wanted, any_order=not ends, ends=ends)
     if scan is None:
         return None
-    (keys, *_), (key_rows, *_), _, steps = scan.expressions[0]
-    if steps or keys.dtype != _INT:
+    by = _lone(scan.expressions[0])
+    if by is None or by.block.dtype != _INT:
         return None
-    return kernels.group_scan(how, keys, key_rows, scan.mask, scan.expressions[1:])
+    reader = Reader()
+    if scan.sort is None:
+        rows, by = scan.rows(reader), reader.column(by)
+        return kernels.scan_groups(rows, by, [(reader.expression(*e), how) for e in scan.expressions[1:]])
+    cells = [_lone(e) for e in scan.expressions[1:]]
+    if None in cells:
+        return None
+    *cells, order = cells
+    rows, codes = scan.rows(reader), reader.codes(order)
+    order = reader.column(order), codes, scan.sort.ascending
+    return kernels.scan_ends(rows, reader.column(by), order, how == "last", [reader.column(c) for c in cells])
 
 
 # ---------------------------------------------------------------------------
@@ -1240,7 +1245,7 @@ def _source(manager):
     """A private view of an ordinary manager, as a part; None if it cannot be one."""
     if type(manager) is not BlockManager or not len(manager.items):
         return None
-    if any(block.dtype == np.void for block in manager.blocks):
+    if any(block.dtype == np.void or not memory.safe(block) for block in manager.blocks):
         return None
     view = BlockManager(tuple(_view(b) for b in manager.blocks), list(manager.axes), verify_integrity=False)
     view._blknos, view._blklocs = manager.blknos.copy(), manager.blklocs.copy()
@@ -1259,7 +1264,7 @@ def pick_rows(manager, rows, index, missing):
     rows = np.ascontiguousarray(rows)
     missing = missing and bool(len(rows)) and kernels.has_negative(rows)
     parts, done = _parts_of(manager), {}
-    parts = [part and part.at(_Rows(len(rows), rows), missing, done) for part in parts]
+    parts = [part and part.at(Rows(link=rows), missing, done) for part in parts]
     if None in parts:
         return None
     found = _lazy(_Frame(parts), [_raw_axes(manager)[0].view(), index])
@@ -1278,63 +1283,122 @@ def _parts_of(manager):
 
 def _shared_mask(manager):
     """A block that shares the values of a bool Series, so that pandas copies
-    them before it writes there; None if they are not plain."""
+    them before it writes there; None if they are not plain, or a program can
+    write to them."""
     if type(manager) is not SingleBlockManager:
         return None
     block = manager.blocks[0]
-    values = block.values
-    if type(values) is not np.ndarray or values.dtype != bool or not values.flags.c_contiguous:
+    if block.dtype != _BOOL or not memory.safe(block):  # before `values` counts as well
         return None
-    # Only memory of our kernels, which nobody but pandas knows: a Series can
-    # also sit on an array, or a buffer, that its owner still writes to.
-    if '"turbopan.buffer"' not in (repr(values.base) if type(values.base).__name__ == "PyCapsule" else ""):
+    values = block.values
+    if type(values) is not np.ndarray or not values.flags.c_contiguous:
         return None
     return type(block)(values, placement=block.mgr_locs, ndim=1, refs=block.refs)
+
+
+def _alignment(parts):
+    """(whether the columns of all parts can be read by the row numbers of one
+    filter, that filter or None for all rows)"""
+    rows = {id(p.rows): p.rows for p in parts}
+    kept = {None if r is None else r.kept for r in rows.values()}
+    if len(kept) > 1 or any(r is not None and r.sort is not None for r in rows.values()):
+        return False, None
+    (only,) = kept
+    if any(r is not None and type(r.link) is int for r in rows.values()) and not only.joins:
+        return False, None  # finished meanwhile
+    return True, only
+
+
+def _kept_parts(parts, kept):
+    """Aligned parts at the rows of a further filter or join."""
+    rows = {id(p.rows): Rows(kept, None if p.rows is None else p.rows.link) for p in parts}
+    found = []
+    for part in parts:
+        source = part._part() if type(part) is _Held else part
+        found.append(_Part(source.manager, source.cols, rows[id(part.rows)], source.missing))
+    return found
+
+
+def join_columns(left, key, right, right_key, inner):
+    """What a merge on int64 columns has when every key is once in `right`:
+    (parts of all columns of `left`, parts of the others of `right`, the index),
+    looked up when read. Or None."""
+    if type(right) is not BlockManager or not is_long(left):
+        return None
+    if type(left) is not LazyBlockManager and right.shape[1] > 2 * left.shape[1]:
+        return None
+    parts = _parts_of(left)
+    source = _source(right) if None not in parts else None
+    if source is None:
+        return None
+    aligned, kept = _alignment(parts)
+    part, i = left._state.where(key) if type(left) is LazyBlockManager and left._state.blocks is None else (parts[0], key)
+    if not aligned or type(part) is not _Part or right.shape[1] == 0:
+        return None
+    found, table = part.input(i), source.input(right_key)
+    if found is None or table is None or found[0].as_float or found[0].block.dtype != _INT:
+        return None
+    if table[0].block.dtype != _INT:
+        return None
+    table = packs.find("lookup", table[0].block, table[0].place, None)
+    if table is None:
+        return None
+    cell, rows = found
+    cell = Cell(cell.block, cell.place, None if rows is None else rows.link)
+    joins = () if kept is None else kept.joins
+    n = left.shape[1] if kept is None else kept.n
+    if kept is None:
+        joined = Kept(n, (), [(cell, table, inner)])
+    else:
+        joined = Kept(n, kept.clauses, [*joins, (cell, table, inner)])
+    if joined.estimate() * n < MIN_ROWS or joined.share * KEEP_SHARE < 1:
+        return None
+    number = len(joins)
+    others = np.delete(source.cols, right_key)
+    missing = False if inner else Misses(joined, number)
+    beside = [_Part(source.manager, others, Rows(joined, number), missing)] if len(others) else []
+    return _kept_parts(parts, joined), beside, PendingIndex(Rows(joined))
+
+
+def from_parts(parts, items, index):
+    return _lazy(_Frame(parts), [items, index])
 
 
 def filter_rows(manager, key):
     """The manager at the rows that `key`, a bool array or the manager of a
     bool Series, keeps; None to filter as usual."""
-    lazy, flags, held = type(manager) is LazyBlockManager, None, None
-    if not isinstance(key, np.ndarray):
-        flags = _flags(key)
-        if flags is None or not lazy:
-            held, key, flags = _shared_mask(key), key.array, None
+    lazy = type(manager) is LazyBlockManager
     parts = _parts_of(manager)
     if None in parts:
         return None
-    if flags is not None and all(part.rows is flags.rows for part in parts):
-        mask = np.logical_and(flags.full, flags.rows.mask)
-    elif len(parts) == 1 and type(parts[0]) is _Part and parts[0].rows is None:
-        key = key.array if flags is not None else key
-        # The caller may change it before the columns are made.
-        mask = key.copy() if held is None else held.values
+    flags = None if isinstance(key, np.ndarray) else _pending_flags(key)
+    aligned, kept = _alignment(parts)
+    if flags is not None and aligned and flags.kept is kept:
+        n, clause = flags.n, flags.clause
+    elif aligned and kept is None:
+        mask = None if isinstance(key, np.ndarray) else _shared_mask(key)
+        if mask is None:  # the caller may change it before the columns are made
+            mask = Mask((key if isinstance(key, np.ndarray) else key.array).copy())
+        n, clause = len(mask.values), ((("mask", mask),), [0])
     else:
-        rows = kernels.nonzero(np.ascontiguousarray(key.array if flags is not None else key))
-        if len(rows) == manager.shape[1]:
+        picked = kernels.nonzero(np.ascontiguousarray(key if isinstance(key, np.ndarray) else key.array))
+        if len(picked) == manager.shape[1]:
             return None
-        return pick_rows(manager, rows, _PendingIndex(len(rows), _raw_axes(manager)[1], lambda: rows), False)
-    size = int(np.count_nonzero(mask))
-    if size == manager.shape[1]:
+        return pick_rows(manager, picked, PendingIndex(Rows(link=picked), _raw_axes(manager)[1]), False)
+    found = _narrowed(kept, n, clause)
+    small = found.estimate() * n < MIN_ROWS or found.share * KEEP_SHARE < 1
+    if small and not lazy:
         return None
-    if _is_small(size, manager) and not lazy:
-        return None
-    rows = _Rows(size, mask=mask, held=held)
-    if flags is None:
-        index = _PendingIndex(size, _raw_axes(manager)[1], rows.array)
-    else:
-        kept = flags
-        index = _PendingIndex(size, _raw_axes(manager)[1], lambda: kernels.nonzero(kept.make_1d().values))
-    parts = [_Part(p.manager, p.cols, rows) for p in parts]
-    found = _lazy(_Frame(parts), [_raw_axes(manager)[0].view(), index])
-    if _is_small(size, manager):
-        _settle(found)
-    return found
+    index = index_at(_raw_axes(manager)[1], kept, found)
+    result = _lazy(_Frame(_kept_parts(parts, found)), [_raw_axes(manager)[0].view(), index])
+    if small:
+        _settle(result)
+    return result
 
 
 def sort_rows(manager, key, ascending, last, ignore_index):
     """The manager sorted by its column number `key`, when read; or None."""
-    if _is_small(manager.shape[1], manager):
+    if not is_long(manager):
         return None
     if type(manager) is not LazyBlockManager:
         source = _source(manager)
@@ -1344,15 +1408,12 @@ def sort_rows(manager, key, ascending, last, ignore_index):
     column = manager._state.column(key) if manager._state.blocks is None else None
     if column is None or column.dtype not in (_FLOAT, _INT):
         return None
-
-    def keys():
-        values = column.make_1d().values
-        return values if values.flags.c_contiguous else np.ascontiguousarray(values)
-
-    n, done = manager.shape[1], {}
-    sort = _Sort(keys, ascending, last, manager)
-    parts = [part.sorted(sort, n, done) for part in manager._parts()]
-    index = _any_index(n) if ignore_index else _PendingIndex(n, _raw_axes(manager)[1], sort.order)
+    place = column.source()
+    source = place[0].input(place[1]) if place is not None and type(place[0]) is _Part else None
+    cell = source[0] if source is not None and source[1] is None and not source[0].as_float else None
+    sort, done = Sort(column, cell, ascending, last, manager), {}
+    parts = [part.sorted(sort, done) for part in manager._parts()]
+    index = PendingIndex(Rows(sort=sort), None if ignore_index else _raw_axes(manager)[1])
     return _lazy(_Frame(parts), [manager.items.view(), index])
 
 

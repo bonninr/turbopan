@@ -35,7 +35,7 @@ import pandas as pd
 from pandas._libs.lib import no_default
 
 from ._core import kernels
-from . import fast_frames, fast_numbers
+from . import fast_frames, fast_numbers, memory, packs
 from .fast_numbers import beside, filter_rows, gather, pick_rows, take_index, whole_pieces
 from .fast_strings import FastStringArray
 
@@ -242,11 +242,17 @@ def install(strict: bool = False, fast: bool = False) -> bool:
             ("lazy_insert", pd.DataFrame, "_set_item", fast_frames.set_item),
             ("lazy_sort", pd.DataFrame, "sort_values", fast_frames.sort_values),
             ("lazy_groupby", pd.DataFrame, "groupby", fast_frames.frame_groupby),
+            ("lazy_logic", NDFrame, "__invert__", fast_frames.invert),
         ):
             _patch_method(name, cls, attr, _in_fast_mode(native))
         columns = pd.DataFrame.__dict__["columns"]
         pd.DataFrame.columns = fast_frames.Axis(columns)
         _undo.append(lambda: setattr(pd.DataFrame, "columns", columns))
+        _patch_method("trust", pd.DataFrame, "sort_values", _trusted("trust", lambda frame, *_, **__: (frame,)))
+        _patch_function("trust_merge", merge, "merge", _trusted("trust_merge", _merge_sides))
+        _patch_function("lazy_merge", merge, "merge", _in_fast_mode(fast_frames.merge))
+        _watch_arrays(NDFrame)
+        _watch_writes(managers, Block)
         joined = managers.BlockManager.__dict__["concat_horizontal"]
         managers.BlockManager.concat_horizontal = _concat_horizontal(joined.__func__)
         _undo.append(lambda: setattr(managers.BlockManager, "concat_horizontal", joined))
@@ -277,8 +283,92 @@ def uninstall() -> None:
     """Restores the original pandas functions."""
     global _FAST
     _FAST = False
+    memory.finish_all()
     while _undo:
         _undo.pop()()
+
+
+# ---------------------------------------------------------------------------
+# Memory that pending results or packed copies depend on (memory.py, packs.py)
+# ---------------------------------------------------------------------------
+def _trusted(name, frames):
+    """Calls pandas, which holds arrays of the frames meanwhile."""
+
+    def native(*args, **kwargs):
+        if not _FAST:
+            return NotImplemented
+        managers = [x._mgr for x in frames(*args, **kwargs) if isinstance(x, (pd.DataFrame, pd.Series))]
+        lazy = (fast_numbers.LazyBlockManager, fast_numbers.LazySingleManager)
+        with memory.trusting([b for m in managers if type(m) not in lazy for b in m.blocks]):
+            return _original[name](*args, **kwargs)
+
+    return native
+
+
+def _merge_sides(left=None, right=None, *_, **__):
+    return left, right
+
+
+def _watch_arrays(NDFrame):
+    """Tells memory.given about every array that pandas hands out."""
+    from pandas.core.base import IndexOpsMixin
+    from pandas.core.window.rolling import RollingAndExpandingMixin
+
+    def watch(cls, attr, result_of, wrap=lambda f: f):
+        original = cls.__dict__[attr]
+        function = result_of(original)
+
+        def wrapper(self, *args, **kwargs):
+            result = function(self, *args, **kwargs)
+            if isinstance(self, (pd.Series, pd.DataFrame)):
+                memory.given(self)
+            return result
+
+        for name in ("__name__", "__qualname__", "__doc__", "__module__"):
+            setattr(wrapper, name, getattr(function, name, None))
+        setattr(cls, attr, wrap(wrapper))
+        _undo.append(lambda: setattr(cls, attr, original))
+
+    for cls, attr in ((pd.Series, "values"), (pd.Series, "array"), (pd.DataFrame, "values")):
+        watch(cls, attr, lambda p: p.fget, property)
+    for cls, attr in (
+        (pd.Series, "__array__"), (NDFrame, "__array__"), (IndexOpsMixin, "to_numpy"), (pd.DataFrame, "to_numpy"),
+    ):  # fmt: skip
+        if attr in cls.__dict__:
+            watch(cls, attr, lambda f: f)
+
+    def apply(self, *args, **kwargs):  # raw=True gives the function views
+        if isinstance(self.obj, pd.Series):
+            memory.given(self.obj)
+        return NotImplemented
+
+    _patch_method("window_function", RollingAndExpandingMixin, "apply", apply)
+
+
+def _watch_writes(managers, Block):
+    """Drops the packed copies of columns that pandas is about to change, so
+    that it need not copy the columns for their sake."""
+
+    def of_block(self, blkno):
+        if packs.any_made():
+            packs.forget(self.blocks[blkno])
+        return NotImplemented
+
+    def of_single(self, *_):
+        if packs.any_made():
+            packs.forget(self._block)
+        return NotImplemented
+
+    def of_inplace(self, inplace):
+        if inplace and packs.any_made():
+            packs.forget(self)
+        return NotImplemented
+
+    _patch_method("write", managers.BaseBlockManager, "_has_no_reference_block", of_block)
+    if "_has_no_reference" in managers.SingleBlockManager.__dict__:
+        _patch_method("write", managers.SingleBlockManager, "_has_no_reference", of_single)
+    for attr in ("_maybe_copy", "_get_refs_and_copy"):
+        _patch_method("write", Block, attr, of_inplace)
 
 
 # ---------------------------------------------------------------------------
@@ -993,10 +1083,11 @@ def _concat_horizontal(original):
 def _filter_later(frame, key):
     """frame[key] with its rows and columns still to be made, or None."""
     if isinstance(key, pd.Series):
-        if key._mgr.shape != (len(frame),) or key.dtype != bool:
+        if key.dtype != bool:
             return None
-        if not fast_numbers.same_rows(key._mgr, frame._mgr) and not key.index.equals(frame.index):
-            return None
+        if not fast_numbers.same_rows(key._mgr, frame._mgr):
+            if key._mgr.shape != (len(frame),) or not key.index.equals(frame.index):
+                return None
         key = key._mgr
     elif not _is_plain(key) or key.dtype != bool or key.shape != (len(frame),):
         return None
@@ -1209,7 +1300,7 @@ def _lazy_side(series, x, division):
 
 def _series_arith(self, other, op):
     """Arithmetic with a float64 result, put off until it is read."""
-    if not _FAST or type(self) is not pd.Series or len(self) < fast_numbers.MIN_ROWS:
+    if not _FAST or type(self) is not pd.Series or not fast_numbers.is_long(self._mgr):
         return NotImplemented
     code, swapped = _OPS.get(op.__name__, (9, False))
     if code > 3 or self.dtype not in (np.float64, np.int64):
@@ -1228,11 +1319,15 @@ def _series_arith(self, other, op):
 
 
 def _series_compare(self, other, op):
-    if not _FAST or type(self) is not pd.Series or type(self._mgr) is not fast_numbers.LazySingleManager:
+    if not _FAST or type(self) is not pd.Series or not fast_numbers.is_long(self._mgr):
         return NotImplemented
     code, swapped = _OPS.get(op.__name__, (0, True))
     if swapped or (type(other) is pd.Series and not fast_numbers.same_rows(self._mgr, other._mgr)):
         return NotImplemented
+    if self.dtype not in (np.float64, np.int64):
+        return NotImplemented
+    if type(other) is pd.Series and other.dtype != np.float64 and self.dtype != np.float64:
+        return NotImplemented  # integers are compared exactly
     if type(other) is int and -(2**63) <= other < 2**63 and self.dtype == np.int64:
         right = other
     else:

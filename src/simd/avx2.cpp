@@ -107,6 +107,25 @@ std::int64_t keep_items(const void* pv, const std::uint8_t* pick, std::int64_t n
   return at;
 }
 
+inline std::int64_t keep_eight(const std::int64_t* v, unsigned m, std::int64_t* out) {
+  std::int64_t at = 0;
+  for (int k = 0; k < 8; k += 4, m >>= 4) {
+    const __m256i order = _mm256_load_si256(reinterpret_cast<const __m256i*>(kMoves.at[m & 15]));
+    _mm256_storeu_si256(I::at(out + at), _mm256_permutevar8x32_epi32(I::get(v + k), order));
+    at += kCount[m & 15];
+  }
+  return at;
+}
+
+inline std::uint64_t inside(const std::uint8_t* v, std::uint8_t first, std::uint8_t span) {
+  const __m256i from = _mm256_set1_epi8(static_cast<char>(first)), most = _mm256_set1_epi8(static_cast<char>(span));
+  const auto half = [&](const std::uint8_t* p) {
+    const __m256i x = _mm256_sub_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)), from);
+    return static_cast<std::uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(x, most), most)));
+  };
+  return half(v) | static_cast<std::uint64_t>(half(v + 32)) << 32;
+}
+
 #include "loops.inl"
 
 }  // namespace

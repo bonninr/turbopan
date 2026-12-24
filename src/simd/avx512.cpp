@@ -74,6 +74,16 @@ std::int64_t keep_items(const void* pv, const std::uint8_t* pick, std::int64_t n
   return at;
 }
 
+inline std::int64_t keep_eight(const std::int64_t* v, unsigned m, std::int64_t* out) {
+  _mm512_storeu_si512(out, _mm512_maskz_compress_epi64(static_cast<__mmask8>(m), _mm512_loadu_si512(v)));
+  return _mm_popcnt_u32(m);
+}
+
+inline std::uint64_t inside(const std::uint8_t* v, std::uint8_t first, std::uint8_t span) {
+  const __m512i x = _mm512_sub_epi8(_mm512_loadu_si512(v), _mm512_set1_epi8(static_cast<char>(first)));
+  return _mm512_cmple_epu8_mask(x, _mm512_set1_epi8(static_cast<char>(span)));
+}
+
 #include "loops.inl"
 
 }  // namespace

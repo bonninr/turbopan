@@ -187,46 +187,4 @@ void date_field(DateField field, const std::int64_t* values, std::int64_t n, std
 bool elementwise(int op, bool integer, const void* a, bool a_scalar, const void* b, bool b_scalar,
                  std::int64_t n, void* out);
 
-// An expression over float64 values, computed a cache-sized block at a time
-// so that nothing in between is written to memory. Operands are numbered:
-// the columns, then the scalars, then the results of the steps in order.
-struct Expression {
-  struct Column {
-    const void* data;
-    bool integer;  // int64, converted to float64
-    // Row i has data[rows[i]], NaN if rows[i] is -1; null: data[i].
-    const std::int64_t* rows = nullptr;
-  };
-  struct Step {
-    int op;  // a simd::Op; a comparison only as the last step
-    int a, b;
-  };
-  std::vector<Column> columns;
-  std::vector<double> scalars;
-  std::vector<Step> steps;
-  std::int64_t n = 0;
-  const std::uint8_t* mask = nullptr;  // for scans: the rows to use
-};
-constexpr int kMaxExpressionSteps = 16;
-constexpr int kMaxExpressionColumns = 16;
-
-// Writes the last step to `out`: n float64, or n bytes for a comparison.
-// 64-byte aligned. False when the active backend lacks a kernel.
-bool evaluate(const Expression& e, void* out);
-
-// Scans take an expression without steps too: its one column.
-//
-// Sum, minimum or maximum of the values that are not NaN. Without a mask the
-// sum has the bits of nansum on the evaluated column.
-bool scan(const Expression& e, Agg op, Reduced& total);
-// The same for a lone int64 column, whose rows must not be -1. The sum wraps.
-bool scan_int(const Expression& e, Agg op, std::int64_t& value, std::int64_t& count);
-// Sum, Mean, Min or Max of every expression (which share n) by int64 key, for
-// the rows that `mask` keeps (null: all). `groups` gets the keys that occur,
-// ascending, and out[c] one 8-byte value for each: int64 for a lone int64
-// column under Sum, Min and Max, else float64. False when the keys span more
-// than a small table.
-bool group_scan(Agg op, const std::int64_t* keys, const std::int64_t* key_rows, const std::uint8_t* mask,
-                std::int64_t n, const std::vector<Expression>& values, Buffer& groups, std::vector<Buffer>& out);
-
 }  // namespace turbopan::algo

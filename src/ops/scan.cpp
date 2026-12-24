@@ -1,15 +1,10 @@
-// One pass over columns: row lookup, arithmetic, filter and aggregation, a
-// cache-sized block at a time, so that nothing in between goes to memory.
-#include <algorithm>
+// What scans give: counts, columns, totals, groups and first rows.
 #include <atomic>
-#include <cstring>
-#include <limits>
 #include <memory>
-#include <type_traits>
 #include <utility>
-#include <vector>
 
 #include "cells.h"
+#include "rows.h"
 #include "sum_blocks.h"
 
 namespace turbopan::algo {
@@ -18,298 +13,218 @@ using namespace detail;
 
 namespace {
 
-constexpr double kMissing = std::numeric_limits<double>::quiet_NaN();
+constexpr double kInf = std::numeric_limits<double>::infinity();
 
-using BinFn = simd::Binary;
+bool known(const Scan& s, const Column& c) { return c.join < static_cast<int>(s.joins.size()); }
 
-// The expression with a scratch slot for every intermediate result; a slot is
-// free again after the last step that reads it.
-struct Plan {
-  struct Operand {
-    const std::byte* data = nullptr;  // a column
-    const i64* rows = nullptr;        // and where its values are, if not in order
-    int slot = -1;                    // scratch, unless a column is read in place
-    bool integer = false;
-  };
-  struct Step {
-    BinFn fn;
-    int a, b, out;
-  };
-  std::vector<Operand> operands;
-  std::vector<Step> steps;
-  std::vector<double> scalars;
-  int slots = 0, first_scalar = 0;
-  bool ok = false;
+bool compares(const Expression& e) { return !e.steps.empty() && simd::compares(e.steps.back().op); }
 
-  explicit Plan(const Expression& e) {
-    const int columns = static_cast<int>(e.columns.size()), count = static_cast<int>(e.steps.size());
-    const int given = columns + static_cast<int>(e.scalars.size());
-    if (!columns || count > kMaxExpressionSteps || columns > kMaxExpressionColumns) return;
-    if (!count && given != 1) return;
-    scalars = e.scalars;
-    first_scalar = columns;
-    for (const auto& c : e.columns)
-      operands.push_back(
-          {static_cast<const std::byte*>(c.data), c.rows, c.integer || c.rows ? slots++ : -1, c.integer});
-    for (size_t i = 0; i < scalars.size(); ++i) operands.push_back({nullptr, nullptr, slots++, false});
-    std::vector<int> last(static_cast<size_t>(given + count), -1), idle;
-    for (int k = 0; k < count; ++k)
-      for (const int x : {e.steps[static_cast<size_t>(k)].a, e.steps[static_cast<size_t>(k)].b}) {
-        if (x < 0 || x >= given + k) return;
-        last[static_cast<size_t>(x)] = k;
-      }
-    for (int k = 0; k < count; ++k) {
-      const auto& s = e.steps[static_cast<size_t>(k)];
-      const bool cmp = simd::compares(s.op);
-      if (s.op < 0 || s.op >= simd::kOps || (cmp && k + 1 < count)) return;
-      const auto fn = simd::loops().f64[s.op];
-      if (!fn) return;
-      int slot = -1;
-      if (idle.empty()) {
-        slot = slots++;
-      } else {
-        slot = idle.back();
-        idle.pop_back();
-      }
-      operands.push_back({nullptr, nullptr, slot, false});
-      steps.push_back({fn, s.a, s.b, slot});
-      for (const int x : {s.a, s.b})
-        if (x >= given && last[static_cast<size_t>(x)] == k) {
-          const int free = operands[static_cast<size_t>(x)].slot;
-          if (std::find(idle.begin(), idle.end(), free) == idle.end()) idle.push_back(free);
-        }
-    }
-    ok = true;
+// A lone int64 column, which keeps its type.
+bool whole(const Expression& e) { return e.steps.empty() && e.columns[0].integer; }
+
+// The outputs' plans; empty if one of them cannot be done.
+std::vector<Plan> plans_of(const Scan& scan, const std::vector<Output>& outputs) {
+  std::vector<Plan> plans;
+  plans.reserve(outputs.size());
+  for (const Output& o : outputs) {
+    plans.emplace_back(o.value);
+    bool fine = plans.back().ok && !compares(o.value);
+    for (const Column& c : o.value.columns) fine = fine && known(scan, c);
+    if (!fine) return {};
   }
-};
-
-// One thread's scratch for a plan.
-class Evaluator {
- public:
-  explicit Evaluator(const Plan& plan)
-      : plan_(plan), scratch_(static_cast<size_t>(plan.slots) * kBlock + 8) {
-    const auto at = reinterpret_cast<std::uintptr_t>(scratch_.data());
-    base_ = scratch_.data() + ((64 - at % 64) % 64) / 8;
-    for (size_t i = 0; i < plan.scalars.size(); ++i) {
-      double* s = slot(plan.operands[static_cast<size_t>(plan.first_scalar) + i].slot);
-      std::fill(s, s + kBlock, plan.scalars[i]);
-    }
-  }
-
-  Evaluator(Evaluator&&) = default;  // the scratch stays where it is
-  Evaluator(const Evaluator&) = delete;
-
-  // Rows at to at + m; the last step goes to `out`, or to scratch if null.
-  const double* run(i64 at, i64 m, void* out) {
-    for (const auto& c : plan_.operands) {
-      if (!c.data || c.slot < 0) continue;
-      double* s = slot(c.slot);
-      if (!c.rows) {
-        const i64* p = reinterpret_cast<const i64*>(c.data) + at;
-        for (i64 i = 0; i < m; ++i) s[i] = static_cast<double>(p[i]);
-      } else if (c.integer) {
-        const i64* p = reinterpret_cast<const i64*>(c.data);
-        const i64* rows = c.rows + at;
-        for (i64 i = 0; i < m; ++i) s[i] = rows[i] < 0 ? kMissing : static_cast<double>(p[rows[i]]);
-      } else {
-        const double* p = reinterpret_cast<const double*>(c.data);
-        const i64* rows = c.rows + at;
-        for (i64 i = 0; i < m; ++i) s[i] = rows[i] < 0 ? kMissing : p[rows[i]];
-      }
-    }
-    const void* result = plan_.steps.empty() ? source(0, at) : nullptr;
-    for (size_t k = 0; k < plan_.steps.size(); ++k) {
-      const auto& s = plan_.steps[k];
-      void* to = out && k + 1 == plan_.steps.size() ? out : slot(s.out);
-      s.fn(source(s.a, at), source(s.b, at), to, m);
-      result = to;
-    }
-    return static_cast<const double*>(result);
-  }
-
- private:
-  double* slot(int i) { return base_ + static_cast<i64>(i) * kBlock; }
-  const void* source(int x, i64 at) {
-    const auto& o = plan_.operands[static_cast<size_t>(x)];
-    return o.slot < 0 ? static_cast<const void*>(o.data + at * 8) : slot(o.slot);
-  }
-
-  const Plan& plan_;
-  std::vector<double> scratch_;
-  double* base_;
-};
-
-// The rows of a block that a filter keeps.
-struct Kept {
-  std::uint16_t at[kBlock];
-  i64 n = 0;
-  void find(const std::uint8_t* mask, i64 m) {
-    n = 0;
-    for (i64 i = 0; i < m; ++i) {
-      at[n] = static_cast<std::uint16_t>(i);
-      n += mask[i] != 0;
-    }
-  }
-};
-
-bool compares(const Expression& e) {
-  return !e.steps.empty() && simd::compares(e.steps.back().op);
+  return plans;
 }
 
 }  // namespace
 
-bool evaluate(const Expression& e, void* out) {
+i64 keep_rows(const Scan& scan, std::uint8_t* out) {
+  const Asked asked(scan);
+  if (!asked.ok) return -1;
+  const int parts = block_parts(scan.n);
+  std::vector<i64> counts(static_cast<size_t>(parts), 0);
+  run_blocks(scan.n, parts, [&](int t, i64 first, i64 last) {
+    Rows rows(asked);
+    i64 count = 0;
+    for (i64 b = first; b < last; ++b) {
+      count += rows.go(b);
+      if (!out) continue;
+      std::uint8_t* to = out + rows.start();
+      if (rows.all() || !rows.count()) {
+        std::memset(to, rows.count() ? 1 : 0, static_cast<size_t>(rows.length()));
+        continue;
+      }
+      const Bits& bits = rows.bits();
+      for (i64 i = 0; i < rows.length(); i += 8) {
+        const u64 byte = bits.word[i / 64] >> (i % 64) & 0xFF;
+        // Bit k to byte k: seven shifted copies, and bit 7 by itself.
+        const u64 eight = ((byte & 0x7F) * 0x0002040810204081ull & 0x0001010101010101ull) | byte >> 7 << 56;
+        std::memcpy(to + i, &eight, static_cast<size_t>(std::min<i64>(8, rows.length() - i)));
+      }
+    }
+    counts[static_cast<size_t>(t)] = count;
+  });
+  i64 total = 0;
+  for (const i64 c : counts) total += c;
+  return total;
+}
+
+bool list_rows(const Scan& scan, int join, Buffer& out) {
+  const Asked asked(scan);
+  if (!asked.ok || join >= static_cast<int>(scan.joins.size())) return false;
+  const int parts = block_parts(scan.n);
+  std::vector<Buffer> found(static_cast<size_t>(parts));
+  std::vector<i64> counts(static_cast<size_t>(parts), 0);
+  run_blocks(scan.n, parts, [&](int t, i64 first, i64 last) {
+    Rows rows(asked);
+    Buffer& mine = found[static_cast<size_t>(t)];
+    mine = make<i64>((last - first) * kBlock);  // only the start of it is touched
+    i64* to = as<i64>(mine);
+    for (i64 b = first; b < last; ++b) {
+      const i64 count = rows.go(b);
+      if (!count) continue;
+      rows.numbers(join, to);
+      to += count;
+    }
+    counts[static_cast<size_t>(t)] = to - as<i64>(mine);
+  });
+  std::vector<i64> start(static_cast<size_t>(parts) + 1, 0);
+  for (size_t t = 0; t < counts.size(); ++t) start[t + 1] = start[t] + counts[t];
+  out = make<i64>(start.back());
+  parallel_run(parts, [&](int t) {
+    const auto k = static_cast<size_t>(t);
+    if (counts[k]) std::memcpy(as<i64>(out) + start[k], found[k].data(), static_cast<size_t>(counts[k]) * 8);
+  });
+  return true;
+}
+
+double kept_share(const Scan& scan) {
+  const Asked asked(scan);
+  const i64 blocks = (scan.n + kBlock - 1) / kBlock, tried = std::min<i64>(blocks, 16);
+  if (!asked.ok || !blocks) return 1;
+  Rows rows(asked);
+  i64 kept = 0, seen = 0;
+  for (i64 k = 0; k < tried; ++k) {
+    kept += rows.go(tried > 1 ? (blocks - 1) * k / (tried - 1) : 0);
+    seen += rows.length();
+  }
+  return static_cast<double>(kept) / static_cast<double>(seen);
+}
+
+bool evaluate(const Expression& e, i64 n, void* out) {
   const Plan plan(e);
-  if (!plan.ok || e.mask || e.steps.empty()) return false;
-  const bool cmp = simd::compares(e.steps.back().op);
-  const bool stream = !cmp && e.n >= (i64{1} << 20);
-  const i64 blocks = (e.n + kBlock - 1) / kBlock;
-  run_chunks(chunk_count(blocks, 64), blocks, [&](int, i64 lo, i64 hi) {
-    Evaluator evaluator(plan);
-    for (i64 b = lo; b < hi; ++b) {
-      const i64 at = b * kBlock, m = std::min(kBlock, e.n - at);
-      std::byte* to = static_cast<std::byte*>(out) + at * (cmp ? 1 : 8);
-      if (stream && m == kBlock)
-        stream_lines(to, evaluator.run(at, m, nullptr), kBlock / 8);
-      else
-        evaluator.run(at, m, to);
+  if (!plan.ok || e.steps.empty()) return false;
+  const Scan scan{n, {}, {}};
+  const Asked asked(scan);
+  const bool cmp = compares(e), stream = !cmp && n >= (i64{1} << 20);
+  run_blocks(n, block_parts(n, i64{64} * kBlock), [&](int, i64 first, i64 last) {
+    Rows rows(asked);
+    Evaluator values(e, plan);
+    for (i64 b = first; b < last; ++b) {
+      const i64 m = rows.go(b);
+      std::byte* to = static_cast<std::byte*>(out) + rows.start() * (cmp ? 1 : 8);
+      if (stream && m == kBlock) stream_lines(to, values.run(rows), kBlock / 8);
+      else values.run(rows, to);
     }
     if (stream) stream_fence();
   });
   return true;
 }
 
-std::vector<i64> within(const void* values, bool integer, i64 n, const void* bound, bool above) {
-  const auto fn = (integer ? simd::loops().i64 : simd::loops().f64)[static_cast<int>(above ? simd::Op::Ge : simd::Op::Le)];
-  alignas(64) i64 limit[kBlock];
-  std::memcpy(limit, bound, 8);
-  std::fill(limit + 1, limit + kBlock, limit[0]);
-  const auto* data = static_cast<const i64*>(values);
-  const i64 blocks = (n + kBlock - 1) / kBlock;
-  const int chunks = chunk_count(blocks, kGrain / kBlock);
-  std::vector<std::vector<i64>> parts(static_cast<size_t>(chunks));
-  run_chunks(chunks, blocks, [&](int t, i64 lo, i64 hi) {
-    alignas(64) std::uint8_t hit[kBlock + 64] = {};
-    std::vector<i64> found;
-    for (i64 b = lo; b < hi; ++b) {
-      const i64 at = b * kBlock, m = std::min(kBlock, n - at);
-      fn(data + at, limit, hit, m);
-      for (i64 i = 0; i < m; i += 8) {
-        u64 word;
-        std::memcpy(&word, hit + i, 8);
-        if (!word) continue;
-        for (i64 j = i; j < std::min(i + 8, m); ++j)
-          if (hit[j]) found.push_back(at + j);
-      }
-    }
-    parts[static_cast<size_t>(t)] = std::move(found);
-  });
-  std::vector<i64> all;
-  for (const auto& part : parts) all.insert(all.end(), part.begin(), part.end());
-  return all;
-}
-
+// ---------------------------------------------------------------------------
+// Totals
+// ---------------------------------------------------------------------------
 namespace {
 
-// The values of the last step that the filter keeps, block by block.
-auto kept_values(const Expression& e, const Plan& plan) {
-  return [&e, &plan] {
-    return [&e, evaluator = Evaluator(plan), stage = std::vector<double>(e.mask ? kBlock : 0),
-            fn = simd::loops().keep](i64 at, i64 m) mutable {
-      const double* p = evaluator.run(at, m, nullptr);
-      if (!e.mask) return Values{p, m};
-      const i64 kept = fn(p, e.mask + at, m, stage.data());
-      return Values{stage.data(), kept};
-    };
-  };
+// One output of a scan in one thread.
+struct Folding {
+  Evaluator values;
+  double best;
+  u64 sum = 0;
+  i64 least = std::numeric_limits<i64>::max(), most = std::numeric_limits<i64>::min(), count = 0;
+};
+
+void fold_floats(Agg op, const double* v, i64 n, Folding& f, double* block_sum) {
+  const auto& loops = simd::loops();
+  if (op == Agg::Sum) {
+    *block_sum = sum_block(loops.sum, v, n, f.count);
+    return;
+  }
+  const bool min = op == Agg::Min;
+  if (const double s = loops.sum(v, n); s == s) {
+    const double x = min ? loops.min(v, n) : loops.max(v, n);
+    f.best = min ? std::min(f.best, x) : std::max(f.best, x);
+    f.count += n;
+    return;
+  }
+  for (i64 i = 0; i < n; ++i) {
+    if (v[i] != v[i]) continue;
+    f.best = min ? std::min(f.best, v[i]) : std::max(f.best, v[i]);
+    ++f.count;
+  }
 }
 
-template <bool Min>
-Reduced extreme(const Expression& e, const Plan& plan) {
-  const auto& k = simd::loops();
-  const auto fn = Min ? k.min : k.max;
-  constexpr double kInf = std::numeric_limits<double>::infinity();
-  const double init = Min ? kInf : -kInf;
-  const auto pick = [](double a, double b) { return Min ? (b < a ? b : a) : (b > a ? b : a); };
-  const i64 blocks = (e.n + kBlock - 1) / kBlock;
-  const int chunks = chunk_count(blocks, kGrain / kBlock);
-  std::vector<Reduced> parts(static_cast<size_t>(chunks));
-  const auto make = kept_values(e, plan);
-  run_chunks(chunks, blocks, [&](int t, i64 lo, i64 hi) {
-    Reduced best{init, 0};
-    auto source = make();
-    for (i64 b = lo; b < hi; ++b) {
-      const Values v = source(b * kBlock, std::min(kBlock, e.n - b * kBlock));
-      if (!v.n) continue;
-      const double s = k.sum(v.data, v.n);
-      if (s == s) {
-        best.value = pick(best.value, fn(v.data, v.n));
-        best.count += v.n;
-      } else {
-        for (i64 j = 0; j < v.n; ++j) {
-          if (v.data[j] != v.data[j]) continue;
-          best.value = pick(best.value, v.data[j]);
-          ++best.count;
-        }
-      }
-    }
-    parts[static_cast<size_t>(t)] = best;
-  });
-  Reduced r{init, 0};
-  for (const Reduced& x : parts) {
-    r.value = pick(r.value, x.value);
-    r.count += x.count;
-  }
-  return r;
+void fold_ints(Agg op, const i64* v, i64 n, Folding& f) {
+  if (op == Agg::Sum)
+    for (i64 i = 0; i < n; ++i) f.sum += static_cast<u64>(v[i]);
+  else if (op == Agg::Min)
+    for (i64 i = 0; i < n; ++i) f.least = std::min(f.least, v[i]);
+  else
+    for (i64 i = 0; i < n; ++i) f.most = std::max(f.most, v[i]);
+  f.count += n;
 }
 
 }  // namespace
 
-bool scan(const Expression& e, Agg op, Reduced& total) {
-  const Plan plan(e);
-  if (!plan.ok || compares(e)) return false;
-  total = {};
-  if (op == Agg::Sum) {
-    if (e.n > 0) total = sum_blocks(e.n, kept_values(e, plan));
-  } else if (op == Agg::Min || op == Agg::Max) {
-    total = op == Agg::Min ? extreme<true>(e, plan) : extreme<false>(e, plan);
-  } else {
-    return false;
-  }
-  return true;
-}
-
-bool scan_int(const Expression& e, Agg op, i64& value, i64& count) {
-  if (e.columns.size() != 1 || !e.steps.empty() || !e.columns[0].integer) return false;
-  if (op != Agg::Sum && op != Agg::Min && op != Agg::Max) return false;
-  const i64* p = static_cast<const i64*>(e.columns[0].data);
-  const i64* rows = e.columns[0].rows;
-  const std::uint8_t* mask = e.mask;
-  const auto fold = [&](auto combine, i64 none) {
-    const i64 blocks = (e.n + kBlock - 1) / kBlock;
-    const int chunks = chunk_count(blocks, kGrain / kBlock);
-    std::vector<std::pair<i64, i64>> parts(static_cast<size_t>(chunks));
-    run_chunks(chunks, blocks, [&](int t, i64 lo, i64 hi) {
-      const i64 end = std::min(hi * kBlock, e.n);
-      i64 r = none, kept = 0;
-      for (i64 i = lo * kBlock; i < end; ++i) {
-        const i64 x = combine(r, p[rows ? rows[i] : i]);
-        const bool keep = !mask || mask[i];
-        r = keep ? x : r;
-        kept += keep;
+bool reduce(const Scan& scan, const std::vector<Output>& outputs, std::vector<Total>& totals) {
+  const Asked asked(scan);
+  const std::vector<Plan> plans = plans_of(scan, outputs);
+  if (!asked.ok || plans.empty()) return false;
+  for (const Output& o : outputs)
+    if (o.op != Agg::Sum && o.op != Agg::Min && o.op != Agg::Max) return false;
+  const size_t width = outputs.size();
+  const i64 blocks = (scan.n + kBlock - 1) / kBlock;
+  std::vector<double> sums(static_cast<size_t>(blocks) * width);  // added up in the order of the blocks
+  const int parts = block_parts(scan.n);
+  std::vector<std::vector<Folding>> found(static_cast<size_t>(parts));
+  run_blocks(scan.n, parts, [&](int t, i64 first, i64 last) {
+    std::vector<Folding>& mine = found[static_cast<size_t>(t)];
+    for (size_t c = 0; c < width; ++c)
+      mine.push_back({Evaluator(outputs[c].value, plans[c]), outputs[c].op == Agg::Min ? kInf : -kInf});
+    Rows rows(asked);
+    alignas(64) i64 stage[kBlock];
+    for (i64 b = first; b < last; ++b) {
+      const i64 count = rows.go(b);
+      if (!count) continue;
+      for (size_t c = 0; c < width; ++c) {
+        const Output& o = outputs[c];
+        if (whole(o.value)) fold_ints(o.op, rows.ints(o.value.columns[0], stage), count, mine[c]);
+        else fold_floats(o.op, mine[c].values.run(rows), count, mine[c], &sums[static_cast<size_t>(b) * width + c]);
       }
-      parts[static_cast<size_t>(t)] = {r, kept};
-    });
-    value = none;
-    count = 0;
-    for (const auto& [r, kept] : parts) {
-      value = combine(value, r);
-      count += kept;
     }
-  };
-  if (op == Agg::Sum) fold([](i64 a, i64 b) { return static_cast<i64>(static_cast<u64>(a) + static_cast<u64>(b)); }, 0);
-  else if (op == Agg::Min) fold([](i64 a, i64 b) { return std::min(a, b); }, std::numeric_limits<i64>::max());
-  else fold([](i64 a, i64 b) { return std::max(a, b); }, std::numeric_limits<i64>::min());
+  });
+  totals.assign(width, {});
+  for (size_t c = 0; c < width; ++c) {
+    Total& total = totals[c];
+    const Agg op = outputs[c].op;
+    if (op == Agg::Sum && !whole(outputs[c].value)) {
+      SumCell sum;
+      for (i64 b = 0; b < blocks; ++b) sum.add_raw(sums[static_cast<size_t>(b) * width + c]);
+      total.value = sum.s;
+    } else {
+      total.value = op == Agg::Min ? kInf : -kInf;
+    }
+    u64 wrapped = 0;
+    i64 least = std::numeric_limits<i64>::max(), most = std::numeric_limits<i64>::min();
+    for (const auto& mine : found) {
+      if (mine.empty()) continue;
+      const Folding& f = mine[c];
+      if (op == Agg::Min) total.value = std::min(total.value, f.best);
+      if (op == Agg::Max) total.value = std::max(total.value, f.best);
+      wrapped += f.sum, least = std::min(least, f.least), most = std::max(most, f.most);
+      total.count += f.count;
+    }
+    total.whole = op == Agg::Sum ? static_cast<i64>(wrapped) : op == Agg::Min ? least : most;
+  }
   return true;
 }
 
@@ -318,44 +233,136 @@ bool scan_int(const Expression& e, Agg op, i64& value, i64& count) {
 // ---------------------------------------------------------------------------
 namespace {
 
-// One value column of a grouped scan, in one thread.
+constexpr i64 kMostGroups = i64{1} << 15;
+
+// Keys in [base, base + span) have a slot each in a table.
+struct Slots {
+  u64 base = 0;
+  i64 span = 0;
+  bool sure = false;  // no key lies outside
+};
+
+// The place of each key kept, relative to the table. False if one is outside.
+class Keys {
+ public:
+  Keys(const Column& column, const Slots& slots) : column_(column), slots_(slots) {}
+
+  bool read(Rows& rows, std::uint32_t* out) {
+    const i64 count = rows.count();
+    const Narrow* packed = column_.narrow;
+    if (packed && !column_.rows && column_.join < 0 && packed->holds(rows.start()) && slots_.sure) {
+      const auto from = static_cast<i64>(slots_.base);
+      if (rows.all()) {
+        packed->offsets(rows.start(), count, from, out);
+        return true;
+      }
+      std::uint32_t whole[kBlock];
+      packed->offsets(rows.start(), rows.length(), from, whole);
+      const std::uint16_t* at = rows.places();
+      for (i64 k = 0; k < count; ++k) out[k] = whole[at[k]];
+      return true;
+    }
+    const i64* keys = rows.ints(column_, stage_);
+    u64 most = 0;
+    for (i64 k = 0; k < count; ++k) {
+      const u64 slot = static_cast<u64>(keys[k]) - slots_.base;
+      most = std::max(most, slot);
+      out[k] = static_cast<std::uint32_t>(slot);
+    }
+    return most < static_cast<u64>(slots_.span);
+  }
+
+ private:
+  const Column& column_;
+  const Slots& slots_;
+  alignas(64) i64 stage_[kBlock];
+};
+
+// Tries `work` with a table for the range of the keys: a guess from a sample
+// first, then measured. False if the range is too large.
+template <class Work>
+bool with_slots(const Scan& scan, const Asked& asked, const Column& key, Work&& work) {
+  const auto fits = [](i64 lo, i64 hi, i64 pad, Slots& slots) {
+    const u64 width = static_cast<u64>(hi) - static_cast<u64>(lo);
+    if (width >= static_cast<u64>(kMostGroups)) return false;
+    slots.base = static_cast<u64>(lo) - static_cast<u64>(pad);
+    slots.span = static_cast<i64>(width) + 1 + 2 * pad;
+    return true;
+  };
+  Slots slots;
+  if (key.narrow && key.narrow->integer() && !key.rows) {  // bounds of the whole column
+    slots.sure = true;
+    return fits(key.narrow->least(), key.narrow->most(), 0, slots) && work(slots);
+  }
+  if (key.join >= 0) {  // of the whole column, which is shorter than the scan as a rule
+    const i64* v = static_cast<const i64*>(key.data);
+    const i64 n = scan.joins[static_cast<size_t>(key.join)].table->size();
+    if (n > 0 && n <= scan.n) {
+      const auto [lo, hi] = std::minmax_element(v, v + n);
+      if (fits(*lo, *hi, 0, slots)) {
+        slots.sure = true;
+        return work(slots);
+      }
+    }
+  } else {
+    const i64* v = static_cast<const i64*>(key.data);
+    const auto item = [&](i64 i) { return v[key.rows ? key.rows[i] : i]; };
+    i64 lo = item(0), hi = lo;
+    const i64 stride = std::max<i64>(1, scan.n / 1024);
+    for (i64 i = 0; i < scan.n; i += stride) lo = std::min(lo, item(i)), hi = std::max(hi, item(i));
+    if (!fits(lo, hi, static_cast<i64>((static_cast<u64>(hi) - static_cast<u64>(lo)) / 8 + 8), slots)) return false;
+    if (work(slots)) return true;
+  }
+  const int parts = block_parts(scan.n);
+  constexpr i64 kMost = std::numeric_limits<i64>::max(), kLeast = std::numeric_limits<i64>::min();
+  std::vector<std::pair<i64, i64>> ends(static_cast<size_t>(parts), {kMost, kLeast});
+  run_blocks(scan.n, parts, [&](int t, i64 first, i64 last) {
+    Rows rows(asked);
+    alignas(64) i64 stage[kBlock];
+    auto [lo, hi] = ends[static_cast<size_t>(t)];
+    for (i64 b = first; b < last; ++b) {
+      const i64 count = rows.go(b);
+      if (!count) continue;
+      const i64* keys = rows.ints(key, stage);
+      for (i64 k = 0; k < count; ++k) lo = std::min(lo, keys[k]), hi = std::max(hi, keys[k]);
+    }
+    ends[static_cast<size_t>(t)] = {lo, hi};
+  });
+  i64 lo = kMost, hi = kLeast;
+  for (const auto& [a, b] : ends) lo = std::min(lo, a), hi = std::max(hi, b);
+  if (lo > hi) lo = hi = 0;  // no rows
+  slots.sure = true;
+  return fits(lo, hi, 0, slots) && work(slots);
+}
+
+// One output of a grouped scan, in one thread.
 class GroupColumn {
  public:
   virtual ~GroupColumn() = default;
-  // Rows at to at + m, of which `kept` (null: all) belong to groups[k].
-  virtual void add(i64 at, i64 m, const Kept* kept, const std::uint32_t* groups) = 0;
-  virtual void merge(const GroupColumn& o) = 0;
+  // The rows kept, which belong to slots[0 ... count).
+  virtual void add(Rows& rows, const std::uint32_t* slots) = 0;
+  virtual void merge(const GroupColumn& later) = 0;
   virtual void write(const std::vector<i64>& present, void* out) const = 0;
 };
 
 template <class Cell, class V>
 class GroupCells final : public GroupColumn {
  public:
-  GroupCells(const Expression& e, const Plan& plan, Agg op, i64 span)
-      : column_(e.columns[0]), evaluator_(plan), op_(op), cells_(static_cast<size_t>(span)) {}
+  GroupCells(const Output& o, const Plan& plan, i64 span)
+      : o_(o), values_(o.value, plan), cells_(static_cast<size_t>(span)) {}
 
-  void add(i64 at, i64 m, const Kept* kept, const std::uint32_t* groups) override {
+  void add(Rows& rows, const std::uint32_t* slots) override {
     const V* v = nullptr;
-    if constexpr (std::is_same_v<V, double>) {
-      v = evaluator_.run(at, m, nullptr);
-    } else {
-      v = static_cast<const i64*>(column_.data);
-      if (column_.rows) {
-        for (i64 i = 0; i < m; ++i) picked_[i] = v[column_.rows[at + i]];
-        v = picked_;
-      } else {
-        v += at;
-      }
-    }
+    alignas(64) i64 stage[kBlock];
+    if constexpr (std::is_same_v<V, double>) v = values_.run(rows);
+    else v = rows.ints(o_.value.columns[0], stage);
     Cell* cells = cells_.data();
-    if (kept)
-      for (i64 k = 0; k < kept->n; ++k) feed(cells[groups[k]], v[kept->at[k]]);
-    else
-      for (i64 i = 0; i < m; ++i) feed(cells[groups[i]], v[i]);
+    const i64 count = rows.count();
+    for (i64 k = 0; k < count; ++k) feed(cells[slots[k]], v[k]);
   }
 
-  void merge(const GroupColumn& o) override {
-    const auto& other = static_cast<const GroupCells&>(o).cells_;
+  void merge(const GroupColumn& later) override {
+    const auto& other = static_cast<const GroupCells&>(later).cells_;
     for (size_t g = 0; g < cells_.size(); ++g) cells_[g].merge(other[g]);
   }
 
@@ -363,135 +370,309 @@ class GroupCells final : public GroupColumn {
     for (size_t k = 0; k < present.size(); ++k) {
       const Cell& c = cells_[static_cast<size_t>(present[k])];
       if constexpr (std::is_same_v<Cell, SumCell>)
-        static_cast<double*>(out)[k] =
-            op_ == Agg::Sum ? c.s : c.n > 0 ? c.s / static_cast<double>(c.n) : kMissing;
+        static_cast<double*>(out)[k] = o_.op == Agg::Sum ? c.s : c.n > 0 ? c.s / static_cast<double>(c.n) : kNaN;
       else if constexpr (std::is_same_v<Cell, IntSumCell>)
         static_cast<i64*>(out)[k] = static_cast<i64>(c.s);
       else if constexpr (std::is_same_v<V, double>)
-        static_cast<double*>(out)[k] = c.n > 0 ? c.v : kMissing;
+        static_cast<double*>(out)[k] = c.n > 0 ? c.v : kNaN;
       else
         static_cast<i64*>(out)[k] = c.v;
     }
   }
 
  private:
-  Expression::Column column_;
-  Evaluator evaluator_;  // float64 values
-  Agg op_;
+  const Output& o_;
+  Evaluator values_;
   std::vector<Cell> cells_;
-  i64 picked_[std::is_same_v<V, double> ? 1 : kBlock];
 };
 
-bool plain_int(const Expression& e) { return e.steps.empty() && e.columns[0].integer; }
+std::unique_ptr<GroupColumn> group_column(const Output& o, const Plan& plan, i64 span) {
+  const auto make = [&]<template <class> class Cell>() -> std::unique_ptr<GroupColumn> {
+    if (whole(o.value)) return std::make_unique<GroupCells<Cell<i64>, i64>>(o, plan, span);
+    return std::make_unique<GroupCells<Cell<double>, double>>(o, plan, span);
+  };
+  switch (o.op) {
+    case Agg::Sum:
+      if (whole(o.value)) return std::make_unique<GroupCells<IntSumCell, i64>>(o, plan, span);
+      [[fallthrough]];
+    case Agg::Mean: return std::make_unique<GroupCells<SumCell, double>>(o, plan, span);
+    case Agg::Min: return make.template operator()<MinCell>();
+    case Agg::Max: return make.template operator()<MaxCell>();
+    case Agg::First: return make.template operator()<FirstCell>();
+    case Agg::Last: return make.template operator()<LastCell>();
+    default: return nullptr;
+  }
+}
 
-std::unique_ptr<GroupColumn> group_column(const Expression& e, const Plan& plan, Agg op, i64 span) {
-  const bool ints = plain_int(e);
-  if (op == Agg::Mean || (op == Agg::Sum && !ints)) {
-    return std::make_unique<GroupCells<SumCell, double>>(e, plan, op, span);
-  }
-  if (op == Agg::Sum) return std::make_unique<GroupCells<IntSumCell, i64>>(e, plan, op, span);
-  if (op == Agg::Min) {
-    if (ints) return std::make_unique<GroupCells<MinCell<i64>, i64>>(e, plan, op, span);
-    return std::make_unique<GroupCells<MinCell<double>, double>>(e, plan, op, span);
-  }
-  if (ints) return std::make_unique<GroupCells<MaxCell<i64>, i64>>(e, plan, op, span);
-  return std::make_unique<GroupCells<MaxCell<double>, double>>(e, plan, op, span);
+// The keys of the slots that are used, ascending.
+std::vector<i64> present_slots(const std::vector<i64>& rows, const Slots& slots, Buffer& groups) {
+  std::vector<i64> present;
+  for (size_t g = 0; g < rows.size(); ++g)
+    if (rows[g]) present.push_back(static_cast<i64>(g));
+  groups = Buffer(present.size() * 8);
+  for (size_t k = 0; k < present.size(); ++k)
+    static_cast<i64*>(groups.data())[k] = static_cast<i64>(slots.base + static_cast<u64>(present[k]));
+  return present;
 }
 
 }  // namespace
 
-bool group_scan(Agg op, const i64* keys, const i64* key_rows, const std::uint8_t* mask, i64 n,
-                const std::vector<Expression>& values, Buffer& groups, std::vector<Buffer>& out) {
-  constexpr i64 kMostGroups = i64{1} << 15;
-  if (n <= 0 || (op != Agg::Sum && op != Agg::Mean && op != Agg::Min && op != Agg::Max)) return false;
-  std::vector<Plan> plans;
-  plans.reserve(values.size());
-  for (const Expression& e : values) {
-    if (e.columns.empty() || compares(e) || e.n != n) return false;
-    // A missing row has no integer to give.
-    if (plain_int(e) && op != Agg::Mean && e.columns[0].rows &&
-        std::any_of(e.columns[0].rows, e.columns[0].rows + n, [](i64 r) { return r < 0; }))
-      return false;
-    plans.emplace_back(e);
-    if (!plans.back().ok) return false;
-  }
-  const auto key = [&](i64 i) { return keys[key_rows ? key_rows[i] : i]; };
-
-  // Keys in [base, base + span) have a table slot each. A sample guesses the
-  // range; if a key turns up outside, it is measured.
-  for (const bool guess : {true, false}) {
-    i64 lo = key(0), hi = lo;
-    if (guess) {
-      const i64 stride = std::max<i64>(1, n / 1024);
-      for (i64 i = 0; i < n; i += stride) lo = std::min(lo, key(i)), hi = std::max(hi, key(i));
-    } else {
-      const int chunks = chunk_count(n);
-      std::vector<std::pair<i64, i64>> parts(static_cast<size_t>(chunks), {lo, hi});
-      run_chunks(chunks, n, [&](int t, i64 from, i64 to) {
-        auto [a, b] = parts[static_cast<size_t>(t)];
-        for (i64 i = from; i < to; ++i) a = std::min(a, key(i)), b = std::max(b, key(i));
-        parts[static_cast<size_t>(t)] = {a, b};
-      });
-      for (const auto& [a, b] : parts) lo = std::min(lo, a), hi = std::max(hi, b);
-    }
-    const u64 width = static_cast<u64>(hi) - static_cast<u64>(lo);
-    if (width >= static_cast<u64>(kMostGroups)) return false;
-    const i64 pad = guess ? static_cast<i64>(width) / 8 + 8 : 0;
-    const u64 base = static_cast<u64>(lo) - static_cast<u64>(pad);
-    const i64 span = static_cast<i64>(width) + 1 + 2 * pad;
-
+bool group(const Scan& scan, const Column& key, const std::vector<Output>& outputs, Buffer& groups,
+           std::vector<Buffer>& out) {
+  const Asked asked(scan);
+  const std::vector<Plan> plans = plans_of(scan, outputs);
+  if (!asked.ok || plans.empty() || scan.n <= 0 || !key.integer || !known(scan, key)) return false;
+  for (const Output& o : outputs)
+    if (o.op == Agg::Var || o.op == Agg::Std) return false;
+  return with_slots(scan, asked, key, [&](const Slots& slots) {
     struct Table {
       std::vector<i64> rows;
       std::vector<std::unique_ptr<GroupColumn>> columns;
     };
-    const i64 blocks = (n + kBlock - 1) / kBlock;
-    const int chunks = chunk_count(blocks, std::max(kGrain, 4 * span) / kBlock);
-    std::vector<Table> tables(static_cast<size_t>(chunks));
+    const int parts = block_parts(scan.n, std::max(kGrain, 4 * slots.span));
+    std::vector<Table> tables(static_cast<size_t>(parts));
     std::atomic<bool> outside{false};
-    run_chunks(chunks, blocks, [&](int t, i64 first, i64 last) {
+    run_blocks(scan.n, parts, [&](int t, i64 first, i64 last) {
       Table& table = tables[static_cast<size_t>(t)];
-      table.rows.assign(static_cast<size_t>(span), 0);
-      for (size_t c = 0; c < values.size(); ++c)
-        table.columns.push_back(group_column(values[c], plans[c], op, span));
-      i64* rows = table.rows.data();
-      Kept kept;
+      table.rows.assign(static_cast<size_t>(slots.span), 0);
+      for (size_t c = 0; c < outputs.size(); ++c) table.columns.push_back(group_column(outputs[c], plans[c], slots.span));
+      i64* counts = table.rows.data();
+      Rows rows(asked);
+      Keys keys(key, slots);
       std::uint32_t slot[kBlock];
       for (i64 b = first; b < last && !outside.load(std::memory_order_relaxed); ++b) {
-        const i64 at = b * kBlock, m = std::min(kBlock, n - at);
-        if (mask) kept.find(mask + at, m);
-        const i64 count = mask ? kept.n : m;
-        u64 most = 0;
-        for (i64 k = 0; k < count; ++k) {
-          const u64 g = static_cast<u64>(key(at + (mask ? kept.at[k] : k))) - base;
-          most = std::max(most, g);
-          slot[k] = static_cast<std::uint32_t>(g);
-        }
-        if (most >= static_cast<u64>(span)) return outside.store(true, std::memory_order_relaxed);
+        const i64 count = rows.go(b);
         if (!count) continue;
-        for (i64 k = 0; k < count; ++k) ++rows[slot[k]];
-        for (auto& c : table.columns) c->add(at, m, mask ? &kept : nullptr, slot);
+        if (!keys.read(rows, slot)) return outside.store(true, std::memory_order_relaxed);
+        for (i64 k = 0; k < count; ++k) ++counts[slot[k]];
+        for (auto& c : table.columns) c->add(rows, slot);
       }
     });
-    if (outside.load()) continue;
+    if (outside.load()) return false;
     Table& total = tables[0];
     for (size_t t = 1; t < tables.size(); ++t) {
-      for (i64 g = 0; g < span; ++g) total.rows[static_cast<size_t>(g)] += tables[t].rows[static_cast<size_t>(g)];
-      for (size_t c = 0; c < values.size(); ++c) total.columns[c]->merge(*tables[t].columns[c]);
+      for (size_t g = 0; g < total.rows.size(); ++g) total.rows[g] += tables[t].rows[g];
+      for (size_t c = 0; c < outputs.size(); ++c) total.columns[c]->merge(*tables[t].columns[c]);
     }
-    std::vector<i64> present;
-    for (i64 g = 0; g < span; ++g)
-      if (total.rows[static_cast<size_t>(g)]) present.push_back(g);
-    groups = Buffer(present.size() * 8);
-    for (size_t k = 0; k < present.size(); ++k)
-      static_cast<i64*>(groups.data())[k] = static_cast<i64>(base + static_cast<u64>(present[k]));
+    const std::vector<i64> present = present_slots(total.rows, slots, groups);
     out.clear();
     for (const auto& c : total.columns) {
       out.emplace_back(present.size() * 8);
       c->write(present, out.back().data());
     }
     return true;
+  });
+}
+
+// ---------------------------------------------------------------------------
+// In the order of a column
+// ---------------------------------------------------------------------------
+namespace {
+
+// The row that comes first so far (or last), by a value and then by its number.
+template <class T>
+struct Leader {
+  T value{};
+  i64 row = -1;
+};
+
+// Whether x comes before y. NaN comes last, also in a descending order.
+template <class T>
+bool ahead(T x, T y, bool ascending) {
+  if constexpr (std::is_floating_point_v<T>) {
+    if (x != x || y != y) return x == x && y != y;
   }
-  return false;
+  return ascending ? x < y : y < x;
+}
+
+template <class T>
+bool ends(const Scan& scan, const Asked& asked, const Column& key, const Order& order, bool last,
+          const std::vector<Column>& values, const Slots& slots, std::vector<i64>& seen,
+          std::vector<std::vector<Leader<T>>>& leaders) {
+  const int parts = block_parts(scan.n, std::max(kGrain, 4 * slots.span));
+  const size_t span = static_cast<size_t>(slots.span), width = values.size();
+  std::vector<std::vector<i64>> present(static_cast<size_t>(parts));
+  std::vector<std::vector<std::vector<Leader<T>>>> tables(static_cast<size_t>(parts));
+  const auto better = [&](const Leader<T>& x, const Leader<T>& y) {
+    if (y.row < 0) return x.row >= 0;
+    if (x.row < 0) return false;
+    if (last ? ahead(y.value, x.value, order.ascending) : ahead(x.value, y.value, order.ascending)) return true;
+    if (last ? ahead(x.value, y.value, order.ascending) : ahead(y.value, x.value, order.ascending)) return false;
+    return last ? x.row > y.row : x.row < y.row;
+  };
+  // Codes as ranks: a lower one is nearer to the row looked for.
+  std::uint8_t rank[256];
+  for (int c = 0; c < 256; ++c) {
+    const bool nan = c == Codes::kNan;
+    const int up = order.ascending || nan ? c : Codes::kNan - 1 - c;  // place in the order, NaN last
+    rank[c] = static_cast<std::uint8_t>(last ? 255 - up : up);
+  }
+  std::atomic<bool> outside{false};
+  const T* by = static_cast<const T*>(order.column.data);
+  run_blocks(scan.n, parts, [&](int t, i64 first, i64 end) {
+    auto& mine = tables[static_cast<size_t>(t)];
+    mine.assign(width, std::vector<Leader<T>>(span));
+    auto& rows_seen = present[static_cast<size_t>(t)];
+    rows_seen.assign(span, 0);
+    std::vector<std::uint8_t> nearest(span, 255);  // rank of the leader that is furthest behind, over all values
+    Rows rows(asked);
+    Keys keys(key, slots);
+    std::uint32_t slot[kBlock];
+    alignas(64) i64 stage[kBlock];
+    for (i64 b = first; b < end && !outside.load(std::memory_order_relaxed); ++b) {
+      const i64 count = rows.go(b);
+      if (!count) continue;
+      if (!keys.read(rows, slot)) return outside.store(true, std::memory_order_relaxed);
+      const std::uint16_t* at = rows.places();
+      const std::uint8_t* codes = order.codes ? order.codes->data() + rows.start() : nullptr;
+      const T* ordered = nullptr;
+      if (!codes) {
+        if constexpr (std::is_same_v<T, double>) ordered = rows.floats(order.column, reinterpret_cast<double*>(stage));
+        else ordered = rows.ints(order.column, stage);
+      }
+      for (i64 k = 0; k < count; ++k) {
+        const size_t g = slot[k];
+        rows_seen[g] = 1;
+        if (codes && rank[codes[at[k]]] > nearest[g]) continue;
+        const i64 row = rows.start() + at[k];
+        const Leader<T> next{codes ? by[row] : ordered[k], row};
+        std::uint8_t furthest = 0;
+        for (size_t c = 0; c < width; ++c) {
+          Leader<T>& leader = mine[c][g];
+          if (better(next, leader)) {
+            const Column& v = values[c];
+            const bool there = v.integer || static_cast<const double*>(v.data)[row] == static_cast<const double*>(v.data)[row];
+            if (there) leader = next;
+          }
+          if (codes) furthest = std::max(furthest, leader.row < 0 ? std::uint8_t{255} : rank[order.codes->data()[leader.row]]);
+        }
+        if (codes) nearest[g] = furthest;
+      }
+    }
+  });
+  if (outside.load()) return false;
+  seen = std::move(present[0]);
+  leaders = std::move(tables[0]);
+  for (size_t t = 1; t < tables.size(); ++t) {
+    for (size_t g = 0; g < span; ++g) seen[g] |= present[t][g];
+    for (size_t c = 0; c < width; ++c)
+      for (size_t g = 0; g < span; ++g)
+        if (better(tables[t][c][g], leaders[c][g])) leaders[c][g] = tables[t][c][g];
+  }
+  return true;
+}
+
+}  // namespace
+
+bool group_in_order(const Scan& scan, const Column& key, const Order& order, bool last,
+                    const std::vector<Column>& values, Buffer& groups, std::vector<Buffer>& out) {
+  const Asked asked(scan);
+  const auto plain = [](const Column& c) { return !c.rows && c.join < 0; };
+  if (!asked.ok || scan.n <= 0 || !key.integer || !known(scan, key) || !plain(order.column) || values.empty()) return false;
+  for (const Column& v : values)
+    if (!plain(v)) return false;
+  return with_slots(scan, asked, key, [&](const Slots& slots) {
+    const auto run = [&]<class T>(T) {
+      std::vector<i64> seen;
+      std::vector<std::vector<Leader<T>>> leaders;
+      if (!ends<T>(scan, asked, key, order, last, values, slots, seen, leaders)) return false;
+      const std::vector<i64> present = present_slots(seen, slots, groups);
+      out.clear();
+      for (size_t c = 0; c < values.size(); ++c) {
+        out.emplace_back(present.size() * 8);
+        for (size_t k = 0; k < present.size(); ++k) {
+          const i64 row = leaders[c][static_cast<size_t>(present[k])].row;
+          if (values[c].integer) static_cast<i64*>(out.back().data())[k] = static_cast<const i64*>(values[c].data)[row];
+          else static_cast<double*>(out.back().data())[k] = row < 0 ? kNaN : static_cast<const double*>(values[c].data)[row];
+        }
+      }
+      return true;
+    };
+    return order.column.integer ? run(i64{}) : run(double{});
+  });
+}
+
+bool first_in_order(const void* values, bool integer, i64 n, const Codes& codes, bool ascending, i64 k, i64* rows) {
+  if (k <= 0 || k > n || codes.size() != n) return false;
+  // The codes that hold the first k values.
+  i64 held = 0;
+  int least = ascending ? 0 : Codes::kNan - 1, most = least;
+  for (int step = 0; step < Codes::kNan && held < k; ++step) {
+    const int c = ascending ? step : Codes::kNan - 1 - step;
+    held += codes.count(c);
+    if (ascending) most = c;
+    else least = c;
+  }
+  if (held < k) return false;
+  const int parts = block_parts(n);
+  const auto run = [&]<class T>(T) {
+    const T* v = static_cast<const T*>(values);
+    using Item = Leader<T>;
+    const auto before = [ascending](const Item& x, const Item& y) {
+      if (x.value != y.value) return ascending ? x.value < y.value : y.value < x.value;
+      return x.row < y.row;
+    };
+    const auto shorten = [&](std::vector<Item>& items) {
+      if (static_cast<i64>(items.size()) <= k) return;
+      std::nth_element(items.begin(), items.begin() + k, items.end(), before);
+      items.resize(static_cast<size_t>(k));
+    };
+    std::vector<std::vector<Item>> found(static_cast<size_t>(parts));
+    run_blocks(n, parts, [&](int t, i64 first, i64 last) {
+      auto& mine = found[static_cast<size_t>(t)];
+      Bits bits;
+      for (i64 b = first; b < last; ++b) {
+        if (codes.least(b) > most || codes.most(b) < least) continue;
+        const i64 at = b * kBlock, m = std::min(kBlock, n - at);
+        std::memset(&bits, 0, sizeof bits);
+        simd::loops().between(codes.data() + at, static_cast<std::uint8_t>(least), static_cast<std::uint8_t>(most), m, bits.word);
+        for (i64 w = 0; w < kWords; ++w)
+          for (u64 word = bits.word[w]; word; word &= word - 1) {
+            const i64 row = at + 64 * w + std::countr_zero(word);
+            mine.push_back({v[row], row});
+          }
+      }
+      shorten(mine);
+    });
+    std::vector<Item> all;
+    for (const auto& mine : found) all.insert(all.end(), mine.begin(), mine.end());
+    shorten(all);
+    std::sort(all.begin(), all.end(), before);
+    for (i64 i = 0; i < k; ++i) rows[i] = all[static_cast<size_t>(i)].row;
+  };
+  if (integer) run(i64{});
+  else run(double{});
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+std::vector<i64> within(const void* values, bool integer, i64 n, const void* bound, bool above) {
+  const auto fn = (integer ? simd::loops().i64 : simd::loops().f64)[static_cast<int>(above ? simd::Op::Ge : simd::Op::Le)];
+  alignas(64) i64 limit[kBlock];
+  std::memcpy(limit, bound, 8);
+  std::fill(limit + 1, limit + kBlock, limit[0]);
+  const auto* data = static_cast<const i64*>(values);
+  const int parts = block_parts(n);
+  std::vector<std::vector<i64>> found(static_cast<size_t>(parts));
+  run_blocks(n, parts, [&](int t, i64 lo, i64 hi) {
+    alignas(64) std::uint8_t hit[kBlock + 64] = {};
+    std::vector<i64> mine;
+    for (i64 b = lo; b < hi; ++b) {
+      const i64 at = b * kBlock, m = std::min(kBlock, n - at);
+      fn(data + at, limit, hit, m);
+      for (i64 i = 0; i < m; i += 8) {
+        u64 word;
+        std::memcpy(&word, hit + i, 8);
+        if (!word) continue;
+        for (i64 j = i; j < std::min(i + 8, m); ++j)
+          if (hit[j]) mine.push_back(at + j);
+      }
+    }
+    found[static_cast<size_t>(t)] = std::move(mine);
+  });
+  std::vector<i64> all;
+  for (const auto& mine : found) all.insert(all.end(), mine.begin(), mine.end());
+  return all;
 }
 
 }  // namespace turbopan::algo

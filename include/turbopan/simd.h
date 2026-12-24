@@ -31,6 +31,26 @@ struct Loops {
   // Copies the 8-byte items whose byte in `pick` is not 0 and returns how
   // many. `out` needs room for all n.
   std::int64_t (*keep)(const void* v, const std::uint8_t* pick, std::int64_t n, void* out);
+  // The same with bit i of `pick` for item i.
+  std::int64_t (*keep_bits)(const void* v, const std::uint64_t* pick, std::int64_t n, void* out);
+
+  // These write bit i for item i, and 0 for what is left of the last word.
+  // v[i] op *bound, by the op from Eq on:
+  void (*f64_where[kOps - 4])(const void* v, const void* bound, std::int64_t n, std::uint64_t* out);
+  void (*i64_where[kOps - 4])(const void* v, const void* bound, std::int64_t n, std::uint64_t* out);
+  // first <= v[i] <= last. Reads whole sets of 64 bytes.
+  void (*between)(const std::uint8_t* v, std::uint8_t first, std::uint8_t last, std::int64_t n, std::uint64_t* out);
+  // v[i] is not 0:
+  void (*bits)(const std::uint8_t* v, std::int64_t n, std::uint64_t* out);
+
+  // Items of 1, 2 or 4 bytes, unsigned. out[i] = base + v[i]:
+  void (*widen[3])(const void* v, std::int64_t base, std::int64_t n, std::int64_t* out);
+  void (*offsets[3])(const void* v, std::uint32_t base, std::int64_t n, std::uint32_t* out);
+  // out[i] = (base + v[i]) / unit, or NaN where v[i] is the largest item (of
+  // 4 bytes: 2^31 - 1, the largest there is).
+  void (*decimals[3])(const void* v, double base, double unit, std::int64_t n, double* out);
+  // out[i] = (v[i] - low) * scale, cut to [0, top] and rounded down; top + 1 for NaN.
+  void (*bins)(const double* v, double low, double scale, std::int32_t top, std::int64_t n, std::int32_t* out);
 };
 
 // Those in use. TURBOPAN_SIMD=basic, avx2 or avx512 asks for a lower one.

@@ -1,5 +1,6 @@
 """Fast mode frames against the same pandas code without fast mode."""
 import copy
+import gc
 import operator
 import pickle
 import sys
@@ -673,6 +674,7 @@ def references():
 
 def main(shard, shards):
     tp.install(strict=True)
+    gc.collect()  # garbage that still refers to a column keeps work on it from waiting
     before = sources()
     bad = count = 0
     for k, (made, make) in enumerate(makers.items()):

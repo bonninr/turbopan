@@ -5,10 +5,13 @@ Every function returns NotImplemented to leave the call to pandas.
 """
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 import pandas as pd
 from pandas.core.dtypes.cast import maybe_unbox_numpy_scalar
 from pandas.core.groupby.generic import DataFrameGroupBy, SeriesGroupBy
+from pandas.core.reshape.merge import _items_overlap_with_suffix
 
 from . import fast_numbers
 from .fast_numbers import LazyBlockManager, LazySingleManager
@@ -121,7 +124,7 @@ def sort_values(
         ascending = ascending[0]
     if type(by) is not str or type(ascending) is not bool or na_position not in ("first", "last"):
         return NotImplemented
-    if type(ignore_index) is not bool or len(self) < fast_numbers.MIN_ROWS:
+    if type(ignore_index) is not bool or not fast_numbers.is_long(self._mgr):
         return NotImplemented
     if not _is_column(self, by):
         return NotImplemented
@@ -132,31 +135,73 @@ def sort_values(
     return self._constructor_from_mgr(manager, axes=None).__finalize__(self, method="sort_values")
 
 
+def merge(
+    left,
+    right,
+    how="inner",
+    on=None,
+    left_on=None,
+    right_on=None,
+    left_index=False,
+    right_index=False,
+    sort=False,
+    suffixes=("_x", "_y"),
+    copy=pd.api.extensions.no_default,
+    indicator=False,
+    validate=None,
+):
+    if type(left) is not pd.DataFrame or type(right) is not pd.DataFrame or how not in ("inner", "left"):
+        return NotImplemented
+    if type(on) is list and len(on) == 1:
+        on = on[0]
+    plain = left_on is None and right_on is None and left_index is False and right_index is False
+    plain = plain and sort is False and indicator is False and validate is None
+    if type(on) is not str or not plain or copy is not pd.api.extensions.no_default or type(suffixes) is not tuple:
+        return NotImplemented
+    if not fast_numbers.is_long(left._mgr) or not _is_column(left, on) or not _is_column(right, on):
+        return NotImplemented
+    items, others = left._mgr.items, right._mgr.items
+    at = others.get_loc(on)
+    found = fast_numbers.join_columns(left._mgr, items.get_loc(on), right._mgr, at, how == "inner")
+    if found is None:
+        return NotImplemented
+    parts, beside, index = found
+    items, others = _items_overlap_with_suffix(items, others.delete(at), suffixes)
+    manager = fast_numbers.from_parts(parts + beside, items.append(others), index)
+    result = left._constructor_from_mgr(manager, axes=None)
+    return result.__finalize__(SimpleNamespace(input_objs=[left, right], left=left, right=right), method="merge")
+
+
 def _is_column(frame, name):
     """Whether name means one column, and nothing else, to pandas."""
     columns = frame.columns
     if columns.nlevels != 1 or not columns.is_unique or name not in columns:
         return False
     index = fast_numbers._raw_axes(frame._mgr)[1]
-    while type(index) is fast_numbers._PendingIndex:
-        index = index._made if index._made is not None else index._index
-    return name not in index.names
+    while type(index) is fast_numbers.PendingIndex:
+        index = index.made if index.made is not None else index.source
+    return index is None or name not in index.names
 
 
 # ---------------------------------------------------------------------------
 # Reductions
 # ---------------------------------------------------------------------------
-def _reduced(name, column, rows, skipna, min_count):
-    """The reduction of a pending column as pandas gives it, or None."""
-    if name == "mean" and column.dtype != _FLOAT:
+def _reduced(name, columns, rows, skipna, min_count):
+    """The reductions of pending columns as pandas gives them, or None.
+    `rows()` tells how many rows there are."""
+    if name == "mean" and any(column.dtype != _FLOAT for column in columns):
         return None
-    found = fast_numbers.reduce("sum" if name == "mean" else name, column)
+    found = fast_numbers.totals("sum" if name == "mean" else name, columns)
     if found is None:
         return None
-    value, count = found
+    values = [_total(name, value, count, rows, skipna, min_count) for value, count in found]
+    return None if any(v is None for v in values) else values
+
+
+def _total(name, value, count, rows, skipna, min_count):
     if type(value) is int:
         return np.int64(value) if count >= max(min_count, 1) else None
-    if not skipna and count < rows:
+    if not skipna and count < rows():
         return np.float64(np.nan)
     if name == "sum":
         return np.float64(value if count >= min_count else np.nan)
@@ -180,8 +225,26 @@ def series_reduce(self, op, name, *, axis=0, skipna=True, numeric_only=False, fi
     min_count = _plain_options(name, skipna, kwds)
     if min_count is None or self._mgr._made is not None:
         return NotImplemented
-    value = _reduced(name, self._mgr._column, len(self), skipna, min_count)
-    return NotImplemented if value is None else maybe_unbox_numpy_scalar(value, object_with_dtype=self)
+    flags = fast_numbers._pending_flags(self._mgr)
+    if flags is not None:
+        if min_count > 0 or name not in ("sum", "mean"):
+            return NotImplemented
+        true, rows = flags.count()
+        if not rows:
+            return NotImplemented
+        values = [np.int64(true) if name == "sum" else np.float64(true / rows)]
+    else:
+        values = _reduced(name, [self._mgr._column], lambda: len(self), skipna, min_count)
+    return NotImplemented if values is None else maybe_unbox_numpy_scalar(values[0], object_with_dtype=self)
+
+
+def invert(self):
+    manager = fast_numbers.invert_flags(self._mgr) if type(self) is pd.Series else None
+    if manager is None:
+        return NotImplemented
+    result = self._constructor_from_mgr(manager, axes=None)
+    object.__setattr__(result, "_name", self._name)
+    return result.__finalize__(self, method="__invert__")
 
 
 def frame_reduce(self, op, name, *, axis=0, skipna=True, numeric_only=False, filter_type=None, **kwds):
@@ -195,10 +258,8 @@ def frame_reduce(self, op, name, *, axis=0, skipna=True, numeric_only=False, fil
     if not kinds <= ({_FLOAT} if name == "mean" else {_FLOAT, _INT}):
         return NotImplemented
     columns = [state.column(i) for i in range(state.width)]
-    if not all(fast_numbers._scannable(c) for c in columns):
-        return NotImplemented
-    values = [_reduced(name, c, len(self), skipna, min_count) for c in columns]
-    if any(v is None for v in values):
+    values = _reduced(name, columns, lambda: len(self), skipna, min_count)
+    if values is None:
         return NotImplemented
     dtype = np.int64 if kinds == {_INT} else np.float64
     return pd.Series(np.array(values, dtype=dtype), index=self.columns)
@@ -301,8 +362,8 @@ def _missing_attribute(self, name):
 
 
 class PendingFrameGroupBy(DataFrameGroupBy):
-    """frame.groupby(name) of a lazy frame. sum, mean, min and max scan the
-    source columns; anything else makes it a DataFrameGroupBy first."""
+    """frame.groupby(name) of a lazy frame. sum, mean, min, max, first and
+    last scan the source columns; anything else makes it a DataFrameGroupBy first."""
 
     __getattr__ = _missing_attribute
 
@@ -324,7 +385,7 @@ class PendingSeriesGroupBy(SeriesGroupBy):
     __getattr__ = _missing_attribute
 
 
-for _how in ("sum", "mean", "min", "max"):
+for _how in ("sum", "mean", "min", "max", "first", "last"):
     setattr(PendingFrameGroupBy, _how, _aggregation(_how))
     setattr(PendingSeriesGroupBy, _how, _aggregation(_how))
 for _cls, _name in ((PendingFrameGroupBy, "DataFrameGroupBy"), (PendingSeriesGroupBy, "SeriesGroupBy")):

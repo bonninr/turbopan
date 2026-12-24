@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 HERE = os.path.dirname(os.path.abspath(__file__))
 JOBS = [("allocator_test.py", {})]
 JOBS += [("fast_numbers_test.py", {}, str(i), "2") for i in range(2)]
+JOBS += [("packs_test.py", env) for env in ({}, {"TURBOPAN_PACKS": "0"})]
 JOBS += [("pandas_parity_test.py", env, f"{i}/4") for env in ({}, {"TURBOPAN_CLUSTER_ROWS": "1"}) for i in range(4)]
 
 

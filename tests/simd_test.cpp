@@ -3,6 +3,7 @@
 #include <cstring>
 #include <limits>
 #include <random>
+#include <utility>
 #include <vector>
 
 #include "check.h"
@@ -76,6 +77,55 @@ void check_binary(const Binary* table) {
   }
 }
 
+template <class F>
+std::vector<std::uint64_t> bits_of(i64 n, F&& f) {
+  std::vector<std::uint64_t> out(static_cast<std::size_t>((n + 63) / 64));
+  for (std::size_t i = 0; i < static_cast<std::size_t>(n); ++i) out[i / 64] |= static_cast<std::uint64_t>(f(i)) << (i % 64);
+  return out;
+}
+
+template <class T, class Table>
+void check_bits(const Table& table, i64 n) {
+  const auto v = numbers<T>(n, 6);
+  for (const T bound : {T(0), T(1), T(-5), n ? v[static_cast<std::size_t>(n / 2)] : T(2)})
+    for (int op = 4; op < kOps; ++op) {
+      std::vector<std::uint64_t> got(static_cast<std::size_t>((n + 63) / 64), 9);
+      table[op - 4](v.data(), &bound, n, got.data());
+      CHECK(got == bits_of(n, [&](std::size_t i) { return holds(op, v[i], bound); }));
+    }
+}
+
+template <class U>
+void check_narrow(const Loops& l, int width, i64 n) {
+  std::mt19937_64 random(7);
+  std::vector<U> v(static_cast<std::size_t>(n) + 64);
+  constexpr U kMissing = sizeof(U) == 4 ? static_cast<U>(0x7FFFFFFF) : std::numeric_limits<U>::max();
+  for (U& x : v) x = random() % 8 ? static_cast<U>(random()) : kMissing;
+  const auto size = static_cast<std::size_t>(n);
+  std::vector<i64> wide(size), wide_want(size);
+  l.widen[width](v.data(), -77, n, wide.data());
+  for (std::size_t i = 0; i < size; ++i) wide_want[i] = static_cast<i64>(v[i]) - 77;
+  CHECK(wide == wide_want);
+  std::vector<std::uint32_t> at(size), at_want(size);
+  l.offsets[width](v.data(), 1000, n, at.data());
+  for (std::size_t i = 0; i < size; ++i) at_want[i] = v[i] + 1000u;
+  CHECK(at == at_want);
+  if constexpr (sizeof(U) == 4)
+    for (U& x : v) x &= 0x7FFFFFFF;
+  std::vector<double> f(size), f_want(size);
+  l.decimals[width](v.data(), -5000, 100, n, f.data());
+  for (std::size_t i = 0; i < size; ++i)
+    f_want[i] = v[i] == kMissing ? std::numeric_limits<double>::quiet_NaN() : (-5000 + static_cast<double>(v[i])) / 100;
+  CHECK(same(f, f_want));
+  if constexpr (sizeof(U) == 1) {
+    for (const auto& [first, last] : {std::pair{0, 255}, std::pair{10, 20}, std::pair{200, 200}, std::pair{255, 255}, std::pair{9, 3}}) {
+      std::vector<std::uint64_t> got((size + 63) / 64, 9);
+      l.between(v.data(), static_cast<std::uint8_t>(first), static_cast<std::uint8_t>(last), n, got.data());
+      CHECK(got == bits_of(n, [&, a = first, b = last](std::size_t i) { return v[i] >= a && v[i] <= b; }));
+    }
+  }
+}
+
 void check(const char* name) {
   const Loops* l = loops_named(name);
   if (!l) {
@@ -120,6 +170,29 @@ void check(const char* name) {
       CHECK_EQ(count, static_cast<i64>(kept_want.size()));
       kept.resize(kept_want.size());
       CHECK(same(kept, kept_want));
+      const std::vector<std::uint64_t> bits = bits_of(n, [&](std::size_t i) { return pick[i] != 0; });
+      std::vector<std::uint64_t> got_bits(bits.size(), 9);
+      l->bits(pick.data(), n, got_bits.data());
+      CHECK(got_bits == bits);
+      kept.assign(v.size(), 0);
+      CHECK_EQ(l->keep_bits(w.data(), bits.data(), n, kept.data()), count);
+      kept.resize(kept_want.size());
+      CHECK(same(kept, kept_want));
+    }
+    check_bits<double>(l->f64_where, n);
+    check_bits<i64>(l->i64_where, n);
+    check_narrow<std::uint8_t>(*l, 0, n);
+    check_narrow<std::uint16_t>(*l, 1, n);
+    check_narrow<std::uint32_t>(*l, 2, n);
+    std::vector<double> x = numbers<double>(n, 5);
+    std::vector<std::int32_t> bin(x.size()), bin_want(x.size());
+    for (const double scale : {0.5, 1e-9, 1e300}) {
+      l->bins(x.data(), -3.5, scale, 1000, n, bin.data());
+      for (std::size_t i = 0; i < x.size(); ++i) {
+        const double at = (x[i] - -3.5) * scale;
+        bin_want[i] = x[i] != x[i] ? 1001 : at >= 1000 ? 1000 : at > 0 ? static_cast<std::int32_t>(at) : 0;
+      }
+      CHECK(bin == bin_want);
     }
   }
 }

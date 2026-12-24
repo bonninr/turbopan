@@ -6,7 +6,9 @@ engine. The comparison is with the fastest of the three, chain by chain.
 Usage: bench_chains.py [rows] [rounds]
 
 The engines take turns in every round, so that other load on the machine
-touches all of them alike.
+touches all of them alike. "first" is the first use of the columns in fast mode,
+"repeated" the third one, which finds packed copies of them (packs.py). The last
+two columns compare both with the fastest polars.
 """
 import math
 import statistics
@@ -18,6 +20,13 @@ import pandas as pd
 import polars as pl
 
 import turbopan.pandas as tp
+
+try:
+    from turbopan import packs
+except ImportError:  # an older build, to compare with
+
+    class packs:
+        clear = staticmethod(lambda: None)
 
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 1_000_000
 ROUNDS = int(sys.argv[2]) if len(sys.argv) > 2 else 7
@@ -35,8 +44,9 @@ pdf = pd.DataFrame(
     }
 )
 pdim = pd.DataFrame({"many": rng.permutation(keys), "v": rng.random(keys), "w": rng.integers(0, 50, keys)})
-ldf = pl.DataFrame({c: pdf[c].to_list() if c == "name" else pdf[c].to_numpy() for c in pdf})
-ldim = pl.DataFrame({c: pdim[c].to_numpy() for c in pdim})
+# Copies: on shared memory, a program could change what pandas put off reading.
+ldf = pl.DataFrame({c: pdf[c].to_list() if c == "name" else pdf[c].to_numpy(copy=True) for c in pdf})
+ldim = pl.DataFrame({c: pdim[c].to_numpy(copy=True) for c in pdim})
 c = pl.col
 
 
@@ -133,24 +143,28 @@ def once(fn):
 
 
 print(f"N={N:,}   median of {ROUNDS} rounds   pandas {pd.__version__}   polars {pl.__version__}")
-print(f"{'chain':28} {'standard':>9} {'fast':>9} {'eager':>9} {'lazy':>9} {'stream':>9} {'fast/std':>9} {'vs best':>8}")
+print(f"{'chain':28} {'standard':>9} {'first':>9} {'repeated':>9} {'eager':>9} {'lazy':>9} {'stream':>9} {'rep/std':>9} {'first':>8} {'repeated':>8}")
 ratios = []
 for name, pandas_fn, polars_fn in cases:
-    times = [[], [], [], [], []]
+    times = [[], [], [], [], [], []]
     for k in range(ROUNDS + 1):
         tp.install(strict=True, fast=False)
         found = [once(pandas_fn)]
         tp.install(fast=True)
+        packs.clear()
+        fresh = once(pandas_fn)  # without packed copies of the columns
+        once(pandas_fn)  # makes them
         found.append(once(pandas_fn))
         found.append(once(lambda: polars_fn(ldf, ldim)))
         found.append(once(lambda: polars_fn(ldf.lazy(), ldim.lazy()).collect()))
         found.append(once(lambda: polars_fn(ldf.lazy(), ldim.lazy()).collect(engine="streaming")))
+        found.append(fresh)
         if k:  # the first round warms up
             for t, x in zip(times, found):
                 t.append(x)
-    std, fast, *others = (statistics.median(t) for t in times)
-    ratios.append((std / fast, min(others) / fast))
-    print(f"{name:28} {std:9.2f} {fast:9.2f}" + "".join(f" {x:9.2f}" for x in others), end="")
-    print(f" {ratios[-1][0]:8.2f}x {ratios[-1][1]:7.2f}x")
-mean = [math.exp(statistics.fmean(math.log(r[k]) for r in ratios)) for k in range(2)]
-print(f"{'geometric mean':28} {'':49} {mean[0]:8.2f}x {mean[1]:7.2f}x")
+    std, fast, *others, first = (statistics.median(t) for t in times)
+    ratios.append((std / fast, min(others) / first, min(others) / fast))
+    print(f"{name:28} {std:9.2f} {first:9.2f} {fast:9.2f}" + "".join(f" {x:9.2f}" for x in others), end="")
+    print(f" {ratios[-1][0]:8.2f}x {ratios[-1][1]:7.2f}x {ratios[-1][2]:7.2f}x")
+mean = [math.exp(statistics.fmean(math.log(r[k]) for r in ratios)) for k in range(3)]
+print(f"{'geometric mean':28} {'':59} {mean[0]:8.2f}x {mean[1]:7.2f}x {mean[2]:7.2f}x")

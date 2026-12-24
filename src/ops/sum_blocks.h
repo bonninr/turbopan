@@ -18,6 +18,23 @@ struct Values {
   i64 n;
 };
 
+// The sum of up to kBlock values that are not NaN, whose number is added to
+// `count`; `sum` is that of simd::Loops.
+inline double sum_block(double (*sum)(const double*, i64), const double* v, i64 n, i64& count) {
+  double s = sum(v, n);
+  if (s == s) {
+    count += n;
+    return s;
+  }
+  s = 0;
+  for (i64 i = 0; i < n; ++i) {
+    if (v[i] != v[i]) continue;
+    s += v[i];
+    ++count;
+  }
+  return s;
+}
+
 // nansum of n values that come in blocks: block() makes a thread's source, and
 // source(at, m) gives what is left of the m values from `at`.
 template <class Block>
@@ -32,18 +49,7 @@ Reduced sum_blocks(i64 n, Block block) {
     auto source = block();
     for (i64 b = lo; b < hi; ++b) {
       const auto [q, m] = source(b * kBlock, std::min(kBlock, n - b * kBlock));
-      double s = fn(q, m);
-      if (s == s) {
-        count += m;
-      } else {
-        s = 0;
-        for (i64 j = 0; j < m; ++j) {
-          if (q[j] != q[j]) continue;
-          s += q[j];
-          ++count;
-        }
-      }
-      sums[static_cast<size_t>(b)] = s;
+      sums[static_cast<size_t>(b)] = sum_block(fn, q, m, count);
     }
     counts[static_cast<size_t>(t)] = count;
   });
