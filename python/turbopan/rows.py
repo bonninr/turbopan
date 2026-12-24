@@ -41,27 +41,36 @@ SAMPLE = -1  # the number of scans that only look at some rows
 class Reader:
     """Cells the way the kernels take them. One reader serves one scan."""
 
-    __slots__ = ("turn", "_safe")
+    __slots__ = ("turn", "kept", "_safe")
 
-    def __init__(self, turn=None):
+    def __init__(self, turn=None, kept=None):
         self.turn = packs.turn() if turn is None else turn
+        self.kept = kept  # whose joins the cells mean
         self._safe = {}  # asked once per memory, before this scan has arrays on it
+
+    def _is_safe(self, block):
+        refs = block.refs
+        safe = self._safe.get(id(refs))
+        if safe is None:
+            safe = self._safe[id(refs)] = memory.safe(block)
+        return safe
 
     def _find(self, kind, cell, turn=None):
         if self.turn == SAMPLE:  # no reason to make copies
             return packs.peek(kind, cell.block, cell.place)
-        refs = cell.block.refs
-        safe = self._safe.get(id(refs))
-        if safe is None:
-            safe = self._safe[id(refs)] = memory.safe(cell.block)
-        return packs.find(kind, cell.block, cell.place, self.turn if turn is None else turn, safe)
+        return packs.find(kind, cell.block, cell.place, self.turn if turn is None else turn, self._is_safe(cell.block))
 
     def codes(self, cell, turn=None):
         return self._find("codes", cell, turn) if cell.rows is None else None
 
     def column(self, cell, plain=False):
-        narrow = None if plain else self._find("narrow", cell)
         rows = cell.rows
+        if type(rows) is int and self.kept is not None and self.turn != SAMPLE:
+            kept, table = self.kept, self.kept.joins[rows][1]
+            found = packs.by_key(cell.block, cell.place, table, kept.share * kept.n, self._is_safe(cell.block))
+            if found is not None:
+                return cell.values, None, found, rows
+        narrow = None if plain else self._find("narrow", cell)
         return (cell.values, None, narrow, rows) if type(rows) is int else (cell.values, rows, narrow, -1)
 
     def expression(self, cells, scalars=(), steps=()):
@@ -134,12 +143,14 @@ class Kept:
         return self.share
 
     def _as_asked(self, reader):
+        reader.kept = self
         joins = tuple([(reader.column(key), table, required) for key, table, required in self.joins])
         return self.n, joins, tuple([reader.clause(c, self.turn) for c in self.clauses])
 
     def scan(self, reader):
         """The rows as the kernels take them."""
         with LOCK:
+            reader.kept = self
             if self._mask is None:
                 self.scans += 1
                 if self.scans > 1 and self._is_wide():
@@ -340,12 +351,13 @@ class Sort:
 
         n = self.size
         if self._order is None and self.last and k * 32 <= n:
+            codes = None
             if self.cell is not None:
                 codes = packs.find("codes", self.cell.block, self.cell.place, packs.turn())
-                found = kernels.first_rows(self.cell.values, codes, self.ascending, k) if codes is not None else None
-                if found is not None:
-                    return found
             keys = self.keys() if self.cell is None else self.cell.values
+            found = kernels.first_rows(keys, codes, self.ascending, k)
+            if found is not None:
+                return found
             sample = keys[:: max(1, n // 8192)]
             if keys.dtype.kind == "f":
                 sample = sample[sample == sample]

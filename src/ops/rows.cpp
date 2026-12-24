@@ -71,8 +71,14 @@ const double* Evaluator::run(Rows& rows, void* out) {
 // ---------------------------------------------------------------------------
 Asked::Asked(const Scan& s) : scan(s) {
   const auto known = [&](const Column& c, size_t joins) { return c.join < static_cast<int>(joins); };
-  for (size_t j = 0; j < s.joins.size(); ++j)
-    ok = ok && s.joins[j].table && s.joins[j].key.integer && known(s.joins[j].key, j);
+  for (size_t j = 0; j < s.joins.size(); ++j) {
+    const Column& key = s.joins[j].key;
+    const Lookup* table = s.joins[j].table;
+    ok = ok && table && key.integer && known(key, j);
+    const bool bounds = ok && key.narrow && key.narrow->whole() && key.join < 0 && !key.rows;
+    inside.push_back(bounds && key.narrow->least() >= table->least() &&
+                     static_cast<u64>(key.narrow->most()) - static_cast<u64>(table->least()) < table->span());
+  }
   for (const Clause& clause : s.where) {
     bool joins = false;
     int depth = 0;
@@ -112,7 +118,7 @@ Asked::Asked(const Scan& s) : scan(s) {
 }
 
 Rows::Rows(const Asked& asked)
-    : asked_(asked), stage_(kBlock), other_(kBlock), found_(asked.scan.joins.size() * kBlock),
+    : asked_(asked), stage_(kBlock), other_(kBlock), slots_(asked.scan.joins.size() * kBlock),
       looked_(asked.scan.joins.size()) {
   size_t number = 0;
   for (const Clause& clause : asked.scan.where)
@@ -146,7 +152,7 @@ i64 Rows::go(i64 block) {
       // Rows without a match go before anything reads what the match gives.
       for (size_t j = 0; j < scan.joins.size(); ++j) {
         if (!scan.joins[j].required) continue;
-        find(j);
+        require(j);
         if (!count_) return 0;
       }
     }
@@ -187,11 +193,7 @@ i64 Rows::go(i64 block) {
 }
 
 void Rows::keep(const Bits& these) {
-  i64 count = 0;
-  for (i64 w = 0; w < kWords; ++w) {
-    bits_.word[w] &= these.word[w];
-    count += std::popcount(bits_.word[w]);
-  }
+  const i64 count = simd::loops().both(bits_.word, these.word, kWords);
   if (count == count_) return;
   count_ = count;
   all_ = false;
@@ -205,15 +207,7 @@ const std::uint16_t* Rows::places() {
     for (i64 i = 0; i < length_; ++i) places_[i] = static_cast<std::uint16_t>(i);
     return places_;
   }
-  i64 at = 0;
-  for (i64 w = 0; w < kWords; ++w) {
-    u64 word = bits_.word[w];
-    for (i64 base = 64 * w; word; word >>= 8, base += 8) {
-      const auto byte = static_cast<size_t>(word & 0xFF);
-      for (int i = 0; i < 8; ++i) places_[at + i] = static_cast<std::uint16_t>(base + kBitPlaces.at[byte][i]);
-      at += std::popcount(static_cast<unsigned>(byte));
-    }
-  }
+  simd::loops().places(bits_.word, kWords, places_);
   return places_;
 }
 
@@ -329,38 +323,72 @@ void Rows::ask_values(const Condition& c, Bits& out) {
   for (i64 k = 0; k < count_; ++k) out.word[at[k] / 64] |= (packed.word[k / 64] >> (k % 64) & 1) << (at[k] % 64);
 }
 
-// The row that a join finds, for every row kept.
+// Where the keys of a join are in its table, for every row kept.
 void Rows::find(size_t j) {
   if (looked_[j]) return;
-  const Join& join = asked_.scan.joins[j];
-  if (join.key.join >= 0) find(static_cast<size_t>(join.key.join));
-  alignas(64) i64 stage[kBlock];
-  const i64* keys = ints(join.key, stage);
-  const std::uint16_t* at = places();
-  i64* found = found_.data() + j * static_cast<size_t>(kBlock);
-  u64 none = 0;
-  for (i64 k = 0; k < count_; ++k) {
-    const i64 row = join.table->row(keys[k]);
-    found[at[k]] = row;
-    none |= static_cast<u64>(row);
-  }
   looked_[j] = 1;
-  if (!join.required || !(none & kSign)) return;
+  const auto& loops = simd::loops();
+  const Join& join = asked_.scan.joins[j];
+  const Lookup& table = *join.table;
+  const Column& key = join.key;
+  const std::uint32_t none = table.span();
+  std::uint32_t* to = slots_.data() + j * static_cast<size_t>(kBlock);
+  alignas(64) i64 stage[kBlock];
+  if (key.join >= 0 || key.rows || (!all_ && count_ * 4 < length_)) {
+    std::uint32_t found[kBlock];
+    loops.slots(ints(key, stage), table.least(), none, count_, found);
+    const std::uint16_t* at = places();
+    for (i64 k = 0; k < count_; ++k) to[at[k]] = found[k];
+    return;
+  }
+  // The whole block at once is quicker than its rows one by one.
+  if (asked_.inside[j]) {
+    key.narrow->offsets(start_, length_, table.least(), to);
+    return;
+  }
+  const i64* keys = static_cast<const i64*>(key.data) + start_;
+  if (key.narrow && key.narrow->holds(start_)) {
+    key.narrow->ints(start_, length_, stage);
+    keys = stage;
+  }
+  loops.slots(keys, table.least(), none, length_, to);
+}
+
+// Drops the rows for which a join finds nothing.
+void Rows::require(size_t j) {
+  const Lookup& table = *asked_.scan.joins[j].table;
+  if (table.full() && asked_.inside[j]) return;
+  find(j);
+  const std::uint32_t* slot = slots_.data() + j * static_cast<size_t>(kBlock);
+  const std::int32_t* rows = table.rows();
   Bits these{};
-  for (i64 k = 0; k < count_; ++k) these.word[at[k] / 64] |= static_cast<u64>(found[at[k]] >= 0) << (at[k] % 64);
+  const auto mark = [&](auto place) {
+    const std::uint32_t none = table.span();
+    if (table.full())
+      for (i64 k = 0; k < count_; ++k) these.word[place(k) / 64] |= static_cast<u64>(slot[place(k)] < none) << (place(k) % 64);
+    else
+      for (i64 k = 0; k < count_; ++k) these.word[place(k) / 64] |= static_cast<u64>(rows[slot[place(k)]] >= 0) << (place(k) % 64);
+  };
+  if (all_) mark([](i64 k) { return k; });
+  else mark([at = places()](i64 k) -> i64 { return at[k]; });
   keep(these);
 }
 
+const std::uint32_t* Rows::slots(int join) {
+  find(static_cast<size_t>(join));
+  return slots_.data() + static_cast<size_t>(join) * static_cast<size_t>(kBlock);
+}
+
 void Rows::numbers(int join, i64* out) {
-  const std::uint16_t* at = places();
   if (join < 0) {
+    const std::uint16_t* at = places();
     for (i64 k = 0; k < count_; ++k) out[k] = start_ + at[k];
     return;
   }
-  find(static_cast<size_t>(join));
-  const i64* found = found_.data() + static_cast<size_t>(join) * static_cast<size_t>(kBlock);
-  at = places();
-  for (i64 k = 0; k < count_; ++k) out[k] = found[at[k]];
+  const std::uint32_t* slot = slots(join);
+  const std::int32_t* rows = asked_.scan.joins[static_cast<size_t>(join)].table->rows();
+  const std::uint16_t* at = places();
+  for (i64 k = 0; k < count_; ++k) out[k] = rows[slot[at[k]]];
 }
 
 // ---------------------------------------------------------------------------
@@ -368,30 +396,57 @@ void Rows::numbers(int join, i64* out) {
 // ---------------------------------------------------------------------------
 template <class T>
 const T* Rows::at_rows(const Column& c, T* stage) {
-  const i64* rows = c.rows ? c.rows + start_ : nullptr;
-  if (c.join >= 0) {
-    find(static_cast<size_t>(c.join));
-    rows = found_.data() + static_cast<size_t>(c.join) * static_cast<size_t>(kBlock);
-  }
-  const std::uint16_t* at = places();
-  const auto fill = [&](auto get) {
-    for (i64 k = 0; k < count_; ++k) {
-      const i64 row = rows[at[k]];
-      if constexpr (std::is_same_v<T, double>) stage[k] = row < 0 ? kNaN : get(row);
-      else stage[k] = row < 0 ? 0 : get(row);
+  constexpr bool kFloat = std::is_same_v<T, double>;
+  constexpr T kNone = kFloat ? static_cast<T>(kNaN) : T{0};
+  // value(place) for every row kept.
+  const auto each = [&](auto value) {
+    if (all_) {
+      for (i64 k = 0; k < count_; ++k) stage[k] = value(k);
+    } else {
+      const std::uint16_t* at = places();
+      for (i64 k = 0; k < count_; ++k) stage[k] = value(at[k]);
     }
   };
-  if (c.narrow && c.narrow->whole()) {
-    const Narrow& packed = *c.narrow;
-    if (packed.integer()) fill([&](i64 row) { return static_cast<T>(packed.integer_at(row)); });
-    else if constexpr (std::is_same_v<T, double>) fill([&](i64 row) { return packed.float_at(row); });
-  } else if (c.integer) {
-    const auto* v = static_cast<const i64*>(c.data);
-    fill([&](i64 row) { return static_cast<T>(v[row]); });
-  } else if constexpr (std::is_same_v<T, double>) {
-    const auto* v = static_cast<const double*>(c.data);
-    fill([&](i64 row) { return v[row]; });
+  const auto fill = [&](auto row_of) {
+    const auto get = [&](auto item) {
+      each([&](i64 place) {
+        const i64 row = row_of(place);
+        return row < 0 ? kNone : item(row);
+      });
+    };
+    if (c.narrow && c.narrow->whole()) {
+      const Narrow& packed = *c.narrow;
+      if (packed.integer()) get([&](i64 row) { return static_cast<T>(packed.integer_at(row)); });
+      else if constexpr (kFloat) get([&](i64 row) { return packed.float_at(row); });
+    } else if (c.integer) {
+      const auto* v = static_cast<const i64*>(c.data);
+      get([&](i64 row) { return static_cast<T>(v[row]); });
+    } else if constexpr (kFloat) {
+      const auto* v = static_cast<const double*>(c.data);
+      get([&](i64 row) { return v[row]; });
+    }
+  };
+  if (c.join < 0) {
+    fill([rows = c.rows + start_](i64 place) { return rows[place]; });
+    return stage;
   }
+  const std::uint32_t* slot = slots(c.join);
+  if (!c.by_key) {
+    fill([slot, rows = asked_.scan.joins[static_cast<size_t>(c.join)].table->rows()](i64 place) -> i64 { return rows[slot[place]]; });
+    return stage;
+  }
+  const auto whole = [&](auto item) {
+    using U = decltype(item);
+    const U* v = static_cast<const U*>(c.by_key->data());
+    each([slot, v, least = static_cast<u64>(c.by_key->least())](i64 place) {
+      const U x = v[slot[place]];
+      return x == std::numeric_limits<U>::max() ? kNone : static_cast<T>(static_cast<i64>(least + x));
+    });
+  };
+  if (c.by_key->width() == 1) whole(std::uint8_t{});
+  else if (c.by_key->width() == 2) whole(std::uint16_t{});
+  else if (c.by_key->width() == 4) whole(std::uint32_t{});
+  else if constexpr (kFloat) each([slot, v = static_cast<const double*>(c.by_key->data())](i64 place) { return v[slot[place]]; });
   return stage;
 }
 

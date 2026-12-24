@@ -137,9 +137,15 @@ class Lookup {
 
   std::int64_t row(std::int64_t key) const {  // -1: no such key
     const auto at = static_cast<std::uint64_t>(key) - static_cast<std::uint64_t>(least_);
-    return at < span_ ? static_cast<const std::int32_t*>(rows_.data())[at] : -1;
+    return at < span_ ? rows()[at] : -1;
   }
   std::int64_t size() const { return n_; }
+  // Key least() + k has the slot k, below span(). Slot span() is there as well
+  // and has no row, like every slot whose key does not occur.
+  const std::int32_t* rows() const { return static_cast<const std::int32_t*>(rows_.data()); }
+  std::int64_t least() const { return least_; }
+  std::uint32_t span() const { return span_; }
+  bool full() const { return n_ == static_cast<std::int64_t>(span_); }  // every slot has a row
   std::size_t bytes() const { return rows_.size() + sizeof *this; }
 
  private:
@@ -147,7 +153,35 @@ class Lookup {
 
   Buffer rows_;
   std::int64_t least_ = 0, n_ = 0;
-  std::uint64_t span_ = 0;
+  std::uint32_t span_ = 0;
+};
+
+// A column of the frame a Lookup was made for, in the order of the slots: a
+// join that wants the value of a row need not look up the row first.
+class ByKey {
+ public:
+  // `values` has a row for each of the keys. Null for integers that lie too
+  // far apart.
+  static std::shared_ptr<const ByKey> make(const void* values, bool integer, const Lookup& keys);
+
+  bool integer() const { return integer_; }
+  bool belongs(const Lookup& keys) const { return keys_ == &keys; }
+  // Integers are 1, 2 or 4 bytes wide, less least(), and the largest item
+  // stands for no row. float64 are 8 wide, with NaN for no row.
+  int width() const { return width_; }
+  std::int64_t least() const { return least_; }
+  std::int64_t most() const { return most_; }
+  const void* data() const { return data_.data(); }
+  std::size_t bytes() const { return data_.size() + sizeof *this; }
+
+ private:
+  ByKey() = default;
+
+  Buffer data_;
+  const Lookup* keys_ = nullptr;  // only to tell them apart
+  std::int64_t least_ = 0, most_ = 0;
+  int width_ = 8;
+  bool integer_ = false;
 };
 
 }  // namespace turbopan::algo

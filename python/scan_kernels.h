@@ -2,7 +2,7 @@
 //
 // Python describes a scan with tuples, which keep every array alive during the
 // call:
-//   column      (values, rows or None, Narrow or None, number of a join or -1)
+//   column      (values, rows or None, Narrow, ByKey or None, number of a join or -1)
 //   expression  (columns, scalars, steps)
 //   condition   ("compare", column, Codes or None, op, bound), ("test", expression) or ("mask", array)
 //   clause      (conditions, program)
@@ -25,6 +25,7 @@ namespace turbopan_py {
 using CodesPtr = std::shared_ptr<algo::Codes>;
 using NarrowPtr = std::shared_ptr<algo::Narrow>;
 using LookupPtr = std::shared_ptr<algo::Lookup>;
+using ByKeyPtr = std::shared_ptr<algo::ByKey>;
 
 // Whether an array holds int64 (true) or float64; an error for others.
 inline bool is_int64(const py::array& a, const char* what) {
@@ -48,7 +49,7 @@ class ScanReader {
       const auto table = join[1].cast<LookupPtr>();
       scan.joins.push_back({column(join[0]), table.get(), join[2].cast<bool>()});
       if (!scan.joins.back().key.integer) throw py::type_error("scan: expected an int64 key");
-      sizes_.push_back(table->size());
+      tables_.push_back(table.get());
     }
     for (const py::handle item : args[2]) {
       const auto parts = py::reinterpret_borrow<py::tuple>(item);
@@ -66,8 +67,9 @@ class ScanReader {
     c.integer = is_int64(values, "scan");
     c.data = values.data();
     c.join = args[3].cast<int>();
-    if (c.join >= static_cast<int>(sizes_.size())) throw py::value_error("scan: unknown join");
-    std::int64_t want = c.join >= 0 ? sizes_[static_cast<std::size_t>(c.join)] : scan.n;
+    if (c.join >= static_cast<int>(tables_.size())) throw py::value_error("scan: unknown join");
+    const algo::Lookup* table = c.join >= 0 ? tables_[static_cast<std::size_t>(c.join)] : nullptr;
+    std::int64_t want = table ? table->size() : scan.n;
     if (!args[1].is_none()) {
       const auto rows = py::reinterpret_borrow<py::array>(args[1]);
       if (!is_int64(rows, "scan") || rows.size() != scan.n || c.join >= 0) throw py::value_error("scan: bad rows");
@@ -75,7 +77,10 @@ class ScanReader {
       want = values.size();
     }
     if (values.size() != want) throw py::value_error("scan: length mismatch");
-    if (!args[2].is_none()) {
+    if (table && py::isinstance<algo::ByKey>(args[2])) {
+      c.by_key = args[2].cast<ByKeyPtr>().get();
+      if (!c.by_key->belongs(*table) || c.by_key->integer() != c.integer) throw py::value_error("scan: bad copy");
+    } else if (!args[2].is_none()) {
       c.narrow = args[2].cast<NarrowPtr>().get();
       if (c.narrow->size() != values.size() || c.narrow->integer() != c.integer) throw py::value_error("scan: bad copy");
     }
@@ -129,7 +134,7 @@ class ScanReader {
     return c;
   }
 
-  std::vector<std::int64_t> sizes_;  // rows of the frame of each join
+  std::vector<const algo::Lookup*> tables_;  // of each join
 };
 
 inline void require_done(bool done) {
@@ -276,9 +281,9 @@ inline py::object scan_ends(const py::tuple& args, const py::object& key, const 
 }
 
 // The first k rows in the order of a column, or None.
-inline py::object first_rows(const py::array& values, const algo::Codes& codes, bool ascending, std::int64_t k) {
+inline py::object first_rows(const py::array& values, const algo::Codes* codes, bool ascending, std::int64_t k) {
   const bool integer = is_int64(values, "first_rows");
-  if (codes.size() != values.size() || codes.integer() != integer || k < 0) throw py::value_error("first_rows: bad codes");
+  if (k < 0 || (codes && (codes->size() != values.size() || codes->integer() != integer))) throw py::value_error("first_rows: bad codes");
   py::array_t<std::int64_t> rows(k);
   std::int64_t* out = rows.mutable_data();
   bool ok = false;
@@ -309,6 +314,13 @@ inline LookupPtr make_lookup(const Int64Array& keys) {
   return std::const_pointer_cast<algo::Lookup>(algo::Lookup::make(data, n));
 }
 
+inline ByKeyPtr make_by_key(const py::array& values, const LookupPtr& keys) {
+  const bool integer = is_int64(values, "make_by_key");
+  if (values.size() != keys->size()) throw py::value_error("make_by_key: length mismatch");
+  py::gil_scoped_release nogil;
+  return std::const_pointer_cast<algo::ByKey>(algo::ByKey::make(values.data(), integer, *keys));
+}
+
 inline void bind_scan_kernels(py::module_& m) {
   py::class_<algo::Codes, CodesPtr>(m, "Codes", "One byte per value of a column, in the order of the values.")
       .def_property_readonly("nbytes", &algo::Codes::bytes);
@@ -316,12 +328,18 @@ inline void bind_scan_kernels(py::module_& m) {
       .def_property_readonly("nbytes", &algo::Narrow::bytes)
       .def_property_readonly("in_bits", &algo::Narrow::in_bits)
       .def_property_readonly("width", &algo::Narrow::width);
-  py::class_<algo::Lookup, LookupPtr>(m, "Lookup", "Row numbers by key.").def_property_readonly("nbytes", &algo::Lookup::bytes);
+  py::class_<algo::Lookup, LookupPtr>(m, "Lookup", "Row numbers by key.")
+      .def_property_readonly("nbytes", &algo::Lookup::bytes)
+      .def_property_readonly("span", &algo::Lookup::span);
+  py::class_<algo::ByKey, ByKeyPtr>(m, "ByKey", "The values of a column by the keys of a Lookup.")
+      .def_property_readonly("nbytes", &algo::ByKey::bytes)
+      .def_property_readonly("width", &algo::ByKey::width);
   m.def("make_codes", &make_codes, py::arg("values"));
   m.def("make_narrow", &make_narrow, py::arg("values"));
   m.def("narrow_of_codes", [](const CodesPtr& codes) { return std::const_pointer_cast<algo::Narrow>(algo::Narrow::make(codes)); },
         py::arg("codes"));
   m.def("make_lookup", &make_lookup, py::arg("keys"));
+  m.def("make_by_key", &make_by_key, py::arg("values"), py::arg("keys"));
   m.def("kept_count", &kept_count, py::arg("scan"));
   m.def("kept_mask", &kept_mask, py::arg("scan"));
   m.def("kept_rows", &kept_rows, py::arg("scan"), py::arg("join") = -1);

@@ -4,7 +4,8 @@ A scan waits for memory, so it takes as long as its columns are wide. A column
 that a second scan asks for gets a copy of 1 to 4 bytes per value: "codes" for
 filters, "narrow" for the values (in fewer bits still where the copy would
 not fit in the last cache). The key column of a merge gets a "lookup"
-from keys to rows at once.
+from keys to rows at once, and the columns read through it a copy in the order
+of its keys.
 
 A copy must not outlive a write to its column. It is made only where pandas
 blocks are all that can reach the memory (memory.safe), and a guard among the
@@ -70,12 +71,7 @@ def _guard(block):
     return type(block)(np.empty((1, 0)), placement=BlockPlacement(slice(0, 1)), ndim=2, refs=block.refs)
 
 
-def find(kind, block, place, scan, safe=None):
-    """The copy of a column (row `place` of a block), or None. Made when a
-    second scan asks for it, or at once if `scan` is None. `safe`: what
-    memory.safe said, if asked before."""
-    if not ENABLED:
-        return None
+def _copies_of(block, place):
     owner, address, n = kernels.column_key(block.values, place)
     held = _memories.get(owner)
     if held is None:
@@ -83,6 +79,16 @@ def find(kind, block, place, scan, safe=None):
     copies = held.columns.get((address, n))
     if copies is None:
         copies = held.columns[address, n] = _Copies()
+    return held, copies
+
+
+def find(kind, block, place, scan, safe=None):
+    """The copy of a column (row `place` of a block), or None. Made when a
+    second scan asks for it, or at once if `scan` is None. `safe`: what
+    memory.safe said, if asked before."""
+    if not ENABLED:
+        return None
+    held, copies = _copies_of(block, place)
     if kind in copies.made:
         return copies.made[kind]
     if scan is not None and copies.asked.setdefault(kind, scan) == scan:
@@ -91,6 +97,26 @@ def find(kind, block, place, scan, safe=None):
         return None
     values = block.values if block.values.ndim == 1 else block.values[place]
     made = copies.made[kind] = _MAKERS[kind](values, copies)
+    if made is not None and held.guard is None:
+        held.guard = _guard(block)
+    return made
+
+
+def by_key(block, place, lookup, reads, safe):
+    """The column in the order of the keys of a lookup, for a scan that reads
+    it about `reads` times; or None. It is made at once: the scan gains more
+    than that costs, if it reads as many rows as there are keys."""
+    if not ENABLED:
+        return None
+    held, copies = _copies_of(block, place)
+    keys, made = copies.made.get("by_key", (None, None))  # of one lookup at a time
+    if keys is lookup:
+        return made
+    if reads < lookup.span or not safe:
+        return None
+    values = block.values if block.values.ndim == 1 else block.values[place]
+    made = kernels.make_by_key(values, lookup)
+    copies.made["by_key"] = lookup, made
     if made is not None and held.guard is None:
         held.guard = _guard(block)
     return made

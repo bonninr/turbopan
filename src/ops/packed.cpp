@@ -605,35 +605,104 @@ double Narrow::float_at(i64 row) const {
 // ---------------------------------------------------------------------------
 std::shared_ptr<const Lookup> Lookup::make(const i64* keys, i64 n) {
   if (n <= 0 || n >= std::numeric_limits<std::int32_t>::max()) return nullptr;
-  const int chunks = chunk_count(n);
-  std::vector<std::pair<i64, i64>> ends(static_cast<size_t>(chunks), {keys[0], keys[0]});
-  run_chunks(chunks, n, [&](int t, i64 lo, i64 hi) {
-    i64 a = keys[lo], b = a;
-    for (i64 i = lo; i < hi; ++i) a = std::min(a, keys[i]), b = std::max(b, keys[i]);
-    ends[static_cast<size_t>(t)] = {a, b};
-  });
-  auto [least, most] = ends[0];
-  for (const auto& [a, b] : ends) least = std::min(least, a), most = std::max(most, b);
+  const auto [least, most] = ends_of(keys, n);
   const u64 width = static_cast<u64>(most) - static_cast<u64>(least);
-  if (width >= static_cast<u64>(4 * n + 4096)) return nullptr;
+  if (width >= static_cast<u64>(4 * n + 4096) || width >= std::numeric_limits<std::int32_t>::max()) return nullptr;
   std::shared_ptr<Lookup> made(new Lookup);
-  made->least_ = least, made->n_ = n, made->span_ = width + 1;
-  made->rows_ = Buffer(static_cast<size_t>(made->span_) * 4);
+  made->least_ = least, made->n_ = n, made->span_ = static_cast<std::uint32_t>(width + 1);
+  const auto span = static_cast<i64>(made->span_);
+  made->rows_ = Buffer(static_cast<size_t>(span + 1) * 4);
   auto* rows = static_cast<std::int32_t*>(made->rows_.data());
-  parallel_for(static_cast<i64>(made->span_), kGrain, [&](i64 lo, i64 hi) { std::fill(rows + lo, rows + hi, -1); });
-  // Of rows with one key, one stays: the others find it instead of themselves.
-  const auto slot = [&](i64 i) -> std::int32_t& { return rows[static_cast<u64>(keys[i]) - static_cast<u64>(least)]; };
-  run_chunks(chunks, n, [&](int, i64 lo, i64 hi) {
-    for (i64 i = lo; i < hi; ++i)
-      std::atomic_ref<std::int32_t>(slot(i)).store(static_cast<std::int32_t>(i), std::memory_order_relaxed);
+  rows[span] = -1;
+  const auto slot = [&, from = least](i64 i) { return static_cast<std::uint32_t>(static_cast<u64>(keys[i]) - static_cast<u64>(from)); };
+  const int chunks = chunk_count(n);
+  if (chunks == 1) {
+    std::fill(rows, rows + span, -1);
+    bool repeats = false;
+    for (i64 i = 0; i < n; ++i) {
+      std::int32_t& row = rows[slot(i)];
+      repeats |= row >= 0;
+      row = static_cast<std::int32_t>(i);
+    }
+    return repeats ? nullptr : made;
+  }
+  // First the rows go to the part of the table they belong to, then a thread
+  // fills each part: in its own cache, on lines that no other one writes.
+  struct Item {
+    std::uint32_t slot;
+    std::int32_t row;
+  };
+  const int shift = std::max(10, std::min(16, static_cast<int>(std::bit_width(static_cast<u64>(span))) - 6));
+  const i64 buckets = ((span - 1) >> shift) + 1;
+  std::vector<i64> counts(static_cast<size_t>(chunks * buckets), 0);
+  run_chunks(chunks, n, [&](int t, i64 lo, i64 hi) {
+    std::vector<i64> mine(static_cast<size_t>(buckets), 0);
+    for (i64 i = lo; i < hi; ++i) ++mine[slot(i) >> shift];
+    std::copy(mine.begin(), mine.end(), counts.begin() + t * buckets);
+  });
+  const std::vector<i64> start = scatter_positions(counts, chunks, buckets);
+  Buffer items = detail::make<Item>(n);
+  const bool past = n * static_cast<i64>(sizeof(Item)) > last_cache_bytes();
+  run_chunks(chunks, n, [&](int t, i64 lo, i64 hi) {
+    Scatter<Item> out(as<Item>(items), counts.data() + t * buckets, buckets, past);
+    for (i64 i = lo; i < hi; ++i) {
+      const std::uint32_t s = slot(i);
+      out.put(s >> shift, {s, static_cast<std::int32_t>(i)});
+    }
+    out.finish();
   });
   std::atomic<bool> repeats{false};
-  run_chunks(chunks, n, [&](int, i64 lo, i64 hi) {
-    bool other = false;
-    for (i64 i = lo; i < hi; ++i) other |= slot(i) != static_cast<std::int32_t>(i);
-    if (other) repeats.store(true, std::memory_order_relaxed);
+  parallel_run(static_cast<int>(buckets), [&](int b) {
+    std::fill(rows + (i64{b} << shift), rows + std::min(span, i64{b + 1} << shift), -1);
+    bool again = false;
+    for (i64 k = start[static_cast<size_t>(b)]; k < start[static_cast<size_t>(b) + 1]; ++k) {
+      const Item x = as<Item>(items)[k];
+      again |= rows[x.slot] >= 0;
+      rows[x.slot] = x.row;
+    }
+    if (again) repeats.store(true, std::memory_order_relaxed);
   });
   if (repeats.load()) return nullptr;
+  return made;
+}
+
+std::shared_ptr<const ByKey> ByKey::make(const void* values, bool integer, const Lookup& keys) {
+  std::shared_ptr<ByKey> made(new ByKey);
+  made->keys_ = &keys, made->integer_ = integer;
+  const i64 slots = i64{keys.span()} + 1;
+  const std::int32_t* rows = keys.rows();
+  const auto fill = [&](auto none, auto item) {
+    using T = decltype(none);
+    made->width_ = sizeof(T);
+    made->data_ = padded(slots * static_cast<i64>(sizeof(T)));
+    T* out = static_cast<T*>(made->data_.data());
+    parallel_for(slots, kGrain, [&](i64 lo, i64 hi) {
+      for (i64 k = lo; k < hi; ++k) out[k] = rows[k] < 0 ? none : item(rows[k]);
+    });
+  };
+  if (!integer) {
+    const auto* v = static_cast<const double*>(values);
+    fill(std::numeric_limits<double>::quiet_NaN(), [v](i64 row) { return v[row]; });
+    return made;
+  }
+  const auto* v = static_cast<const i64*>(values);
+  const auto [least, most] = ends_of(v, keys.size());
+  made->least_ = least, made->most_ = most;
+  const u64 width = static_cast<u64>(most) - static_cast<u64>(least);
+  const auto narrow = [&, from = least](auto none) {
+    using U = decltype(none);
+    // The rows are read at random: small, more of them are in the near caches.
+    Buffer small = detail::make<U>(keys.size());
+    U* s = as<U>(small);
+    run_chunks(chunk_count(keys.size()), keys.size(), [&](int, i64 lo, i64 hi) {
+      for (i64 i = lo; i < hi; ++i) s[i] = static_cast<U>(static_cast<u64>(v[i]) - static_cast<u64>(from));
+    });
+    fill(static_cast<U>(kLargest<U>), [s](i64 row) { return s[row]; });
+  };
+  if (width < kLargest<std::uint8_t>) narrow(std::uint8_t{});
+  else if (width < kLargest<std::uint16_t>) narrow(std::uint16_t{});
+  else if (width < kLargest<std::uint32_t>) narrow(std::uint32_t{});
+  else return nullptr;
   return made;
 }
 

@@ -266,6 +266,9 @@ def merged():
     e = side()
     x, y = d.merge(e, on="many", how="left"), d.merge(e, on="many")
     assert not packs.ENABLED or type(x._mgr) is type(y._mgr) is fast_numbers.LazyBlockManager
+    if packs.ENABLED:  # the scans did read copies in the order of the keys
+        x.groupby("few")["v"].max()
+        assert any("by_key" in c.made for m in packs._memories.values() for c in m.columns.values())
     d.loc[:, "a"] = 0.0
     d["many"] = 1
     e.loc[:, "v"] = 7.0
@@ -276,6 +279,50 @@ def merged():
     tp.install(fast=True)
     pd.testing.assert_frame_equal(x, expected[0], check_exact=True)
     pd.testing.assert_frame_equal(y, expected[1], check_exact=True)
+
+
+def merged_and_written():
+    """Copies in the order of the keys see writes to the values and to the keys,
+    and do not outlast the lookup they belong to."""
+    asks = {
+        "values": lambda d, e: d.merge(e, on="many").groupby("w")["v"].max(),
+        "left": lambda d, e: d.merge(e, on="many", how="left").groupby("few")["v"].min(),
+        "filter": lambda d, e: d[d["a"] > 0.5].merge(e, on="many")["w"].max(),
+    }
+    writes = {
+        "value": lambda e: e.loc.__setitem__((slice(0, 5000), "v"), 7.0),
+        "group": lambda e: e.loc.__setitem__((slice(0, 5000), "w"), 99),
+        "key": lambda e: e.loc.__setitem__((slice(0, 8), "many"), np.arange(9) + N),
+        "column": lambda e: e.__setitem__("v", e["v"] * 3),
+        "at": lambda e: e.at.__setitem__((5, "v"), 1e6),
+        "array": lambda e: writable(e["v"].to_numpy()).__setitem__(slice(0, 5000), 8.0),
+    }
+    d = frame()
+    for name, write in writes.items():
+        e, f = side(), side()
+        for k in range(3):
+            for how, ask in asks.items():
+                found = ask(d, e)
+                tp.install(fast=False)
+                expected = ask(d, f)
+                tp.install(fast=True)
+                check(f"merged and written {name} {how} {k}", found, expected)
+            write(e)
+            tp.install(fast=False)
+            write(f)
+            tp.install(fast=True)
+    # The same values under two sets of keys, by turns.
+    e = side()
+    e["other"] = e["many"].to_numpy()[::-1].copy()
+    f = e.copy(deep=True)
+    for k in range(4):
+        for key in ("many", "other"):
+            ask = lambda e, key=key: d.merge(e[[key, "v", "w"]].rename(columns={key: "many"}), on="many").groupby("w")["v"].max()  # noqa: E731
+            found = ask(e)
+            tp.install(fast=False)
+            expected = ask(f)
+            tp.install(fast=True)
+            check(f"two keys {key} {k}", found, expected)
 
 
 def dates():
@@ -367,7 +414,7 @@ def uninstalled():
 
 if __name__ == "__main__":
     tp.install(strict=True, fast=True)
-    for test in (repeated, written, handed_out, own_array, unpickled, freed, used, merged, dates, selective, grouped, uninstalled):
+    for test in (repeated, written, handed_out, own_array, unpickled, freed, used, merged, merged_and_written, dates, selective, grouped, uninstalled):
         try:
             test()
         except Exception as e:  # noqa: BLE001 - go on with the others

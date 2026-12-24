@@ -25,19 +25,6 @@ struct alignas(64) Bits {
   u64 word[kWords];
 };
 
-// Which bits of a byte are set, one after the other.
-struct BitPlaces {
-  std::uint8_t at[256][8];
-  constexpr BitPlaces() : at{} {
-    for (unsigned b = 0; b < 256; ++b) {
-      unsigned k = 0;
-      for (unsigned i = 0; i < 8; ++i)
-        if (b >> i & 1) at[b][k++] = static_cast<std::uint8_t>(i);
-    }
-  }
-};
-inline constexpr BitPlaces kBitPlaces;
-
 // The steps of an expression, with a place for every result in between; one
 // is free again after the last step that reads it.
 struct Plan {
@@ -59,6 +46,7 @@ struct Asked {
   std::vector<Codes::Range> ranges;
   std::vector<std::unique_ptr<Plan>> plans;
   std::vector<char> joined;  // whether a clause reads a joined column
+  std::vector<char> inside;  // per join: whether every key is known to lie in the table
   bool ok = true;
 
   explicit Asked(const Scan& s);
@@ -86,6 +74,10 @@ class Rows {
   // The numbers of the rows kept, or of those that a join finds for them.
   void numbers(int join, i64* out);
 
+  // The slots (see Lookup) of the keys of a join, by place in the block: right
+  // for the rows kept.
+  const std::uint32_t* slots(int join);
+
   // The items of the rows kept, one after the other: in `stage` (kBlock
   // items), or where they are. ints() is for int64 columns without a -1.
   const double* floats(const Column& c, double* stage);
@@ -99,6 +91,7 @@ class Rows {
   void spread(const std::uint8_t* found, Bits& out);
   void keep(const Bits& these);
   void find(size_t join);
+  void require(size_t join);
   template <class T>
   const T* at_rows(const Column& c, T* stage);
 
@@ -108,8 +101,8 @@ class Rows {
   bool all_ = true, listed_ = false;
   std::uint16_t places_[kBlock + 8];
   std::vector<double> stage_, other_;
-  std::vector<i64> found_;     // per join and place in the block
-  std::vector<char> looked_;  // per join: whether found_ is up to date
+  std::vector<std::uint32_t> slots_;  // per join and place in the block
+  std::vector<char> looked_;          // per join: whether slots_ is up to date
   std::vector<std::unique_ptr<Evaluator>> evaluators_;
 };
 

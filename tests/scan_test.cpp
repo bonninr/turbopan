@@ -346,11 +346,52 @@ TEST(lookup_finds_rows) {
     CHECK(right);
     CHECK_EQ(t->row(std::numeric_limits<i64>::min()), -1);
     CHECK_EQ(t->row(std::numeric_limits<i64>::max()), -1);
+    CHECK_EQ(t->rows()[t->span()], -1);
+    CHECK_EQ(t->full(), static_cast<i64>(t->span()) == n);
     if (n < 2) continue;
     keys.back() = keys.front();
     CHECK(!Lookup::make(keys.data(), n));
     keys.back() = std::numeric_limits<i64>::max();
     CHECK(!Lookup::make(keys.data(), n));
+  }
+}
+
+TEST(columns_by_key) {
+  for (const i64 n : kSizes) {
+    std::vector<i64> keys(static_cast<size_t>(2 * n));
+    std::iota(keys.begin(), keys.end(), i64{-5});
+    std::shuffle(keys.begin(), keys.end(), std::mt19937_64(4));
+    keys.resize(static_cast<size_t>(n));
+    const auto t = Lookup::make(keys.data(), n);
+    CHECK(t != nullptr);
+    if (!t) continue;
+    for (int kind = 0; kind < kFloatKinds + kIntKinds; ++kind) {
+      const Source s(kind, n, 17);
+      const auto b = ByKey::make(s.data(), s.integer, *t);
+      bool near = true;
+      if (s.integer) {
+        const auto [least, most] = std::minmax_element(s.i.begin(), s.i.end());
+        near = static_cast<u64>(*most) - static_cast<u64>(*least) < std::numeric_limits<std::uint32_t>::max();
+      }
+      CHECK_EQ(b != nullptr, near);
+      if (!b) continue;
+      CHECK(b->belongs(*t) && b->integer() == s.integer);
+      bool right = true;
+      for (i64 k = 0; k <= t->span(); ++k) {
+        const i64 row = t->rows()[k];
+        if (!s.integer) {
+          right &= same(static_cast<const double*>(b->data())[k], row < 0 ? kNaN : s.f[static_cast<size_t>(row)]);
+          continue;
+        }
+        const u64 x = b->width() == 1   ? static_cast<const std::uint8_t*>(b->data())[k]
+                      : b->width() == 2 ? static_cast<const std::uint16_t*>(b->data())[k]
+                                        : static_cast<const std::uint32_t*>(b->data())[k];
+        const u64 none = (u64{1} << 8 * b->width()) - 1;
+        right &= row < 0 ? x == none : x != none && b->least() + static_cast<i64>(x) == s.i[static_cast<size_t>(row)];
+      }
+      CHECK(right);
+      if (s.integer) CHECK(b->least() == *std::min_element(s.i.begin(), s.i.end()) && b->most() == *std::max_element(s.i.begin(), s.i.end()));
+    }
   }
 }
 
@@ -405,16 +446,21 @@ TEST(scans_match_plain_loops) {
     std::vector<Source> s;
     for (int k = 0; k < 3; ++k) s.emplace_back(pick(kFloatKinds), n, static_cast<unsigned>(random()));
     for (const int kind : {0, 1, pick(kIntKinds)}) s.emplace_back(kFloatKinds + kind, n, static_cast<unsigned>(random()));
-    // A joined frame of 3000 rows and one more, joined by a column of the first.
+    // A joined frame of 3000 rows, or of all 4000 keys, and one more, joined by
+    // a column of the first.
+    const i64 m = round % 4 < 2 ? 3000 : 4000;
     std::vector<i64> keys(4000), more(100);
     std::iota(keys.begin(), keys.end(), i64{-2000});
     std::shuffle(keys.begin(), keys.end(), random);
-    keys.resize(3000);
+    keys.resize(static_cast<size_t>(m));
     std::iota(more.begin(), more.end(), i64{0});
     std::shuffle(more.begin(), more.end(), random);
-    const Source v(pick(kFloatKinds), 3000, static_cast<unsigned>(random())), w(kFloatKinds, 3000, static_cast<unsigned>(random())),
+    const Source v(pick(kFloatKinds), m, static_cast<unsigned>(random())), w(kFloatKinds, m, static_cast<unsigned>(random())),
         x(pick(kFloatKinds), 100, static_cast<unsigned>(random()));
-    const auto table = Lookup::make(keys.data(), 3000), other = Lookup::make(more.data(), 100);
+    const auto table = Lookup::make(keys.data(), m), other = Lookup::make(more.data(), 100);
+    const auto v_by_key = ByKey::make(v.data(), false, *table), w_by_key = ByKey::make(w.data(), true, *table),
+               x_by_key = ByKey::make(x.data(), false, *other);
+    const bool ordered = round % 5 > 1;  // the joined columns by key as well
     std::vector<i64> rows(static_cast<size_t>(n));
     for (i64& r : rows) r = static_cast<i64>(random() % static_cast<std::uint64_t>(n + 1)) - 1;
     std::vector<i64> sure = rows;
@@ -429,16 +475,19 @@ TEST(scans_match_plain_loops) {
       std::mt19937_64 same_every_time(seed);
       const auto choose = [&](int m) { return static_cast<int>(same_every_time() % static_cast<std::uint64_t>(m)); };
       Scan scan{n, {}, {}};
+      const auto joined_column = [&](const Source& from, const std::shared_ptr<const ByKey>& by_key, int join, bool compact) -> Column {
+        return {from.data(), from.integer, nullptr, compact ? from.narrow.get() : nullptr, join, compact && ordered ? by_key.get() : nullptr};
+      };
       if (joined) {
         scan.joins.push_back({s[4].column(packed), table.get(), required});
-        scan.joins.push_back({{w.data(), true, nullptr, packed ? w.narrow.get() : nullptr, 0}, other.get(), false});
+        scan.joins.push_back({joined_column(w, w_by_key, 0, packed), other.get(), false});
       }
       const auto column = [&]() -> Column {
         Column c = s[static_cast<size_t>(choose(6))].column(packed);
         const int how = choose(8);
         if (how == 0) c.rows = c.integer ? sure.data() : rows.data();
-        if (joined && how == 1) c = {v.data(), false, nullptr, packed ? v.narrow.get() : nullptr, 0};
-        if (joined && how == 2) c = {x.data(), false, nullptr, packed ? x.narrow.get() : nullptr, 1};
+        if (joined && how == 1) c = joined_column(v, v_by_key, 0, packed);
+        if (joined && how == 2) c = joined_column(x, x_by_key, 1, packed);
         return c;
       };
       const auto expression = [&](bool test) {
@@ -482,7 +531,7 @@ TEST(scans_match_plain_loops) {
       }
       for (int k = 1 + choose(3); k > 0; --k) outputs.push_back({expression(false), static_cast<Agg>(choose(4))});
       key = s[static_cast<size_t>(3 + choose(2))].column(packed);
-      if (joined && required && choose(2)) key = {w.data(), true, nullptr, packed ? w.narrow.get() : nullptr, 0};
+      if (joined && required && choose(2)) key = joined_column(w, w_by_key, 0, packed);
       if (choose(6) == 0) key.rows = key.join < 0 ? sure.data() : nullptr;
       return scan;
     };
@@ -661,14 +710,20 @@ TEST(groups_in_the_order_of_a_column) {
         }
         CHECK(right);
       }
-      if (!by.codes) return;
       const i64 numbers = by.integer ? n : n - static_cast<i64>(std::count_if(by.f.begin(), by.f.end(), [](double x) { return x != x; }));
       if (last) return;
       for (const i64 count : {i64{1}, i64{100}, numbers, numbers + 1}) {
         if (count < 1 || count > n) continue;
         std::vector<i64> rows(static_cast<size_t>(count));
-        const bool done = first_in_order(by.data(), by.integer, n, *by.codes, ascending, count, rows.data());
-        CHECK_EQ(done, count <= numbers);
+        if (by.codes) {
+          const bool done = first_in_order(by.data(), by.integer, n, by.codes.get(), ascending, count, rows.data());
+          CHECK_EQ(done, count <= numbers);
+          if (done) CHECK(std::equal(rows.begin(), rows.end(), order.begin()));
+        }
+        rows.assign(rows.size(), -1);
+        const bool done = first_in_order(by.data(), by.integer, n, nullptr, ascending, count, rows.data());
+        CHECK(!done || count <= numbers);
+        CHECK(done || count > numbers || count * 16 * num_threads() > n);
         if (done) CHECK(std::equal(rows.begin(), rows.end(), order.begin()));
       }
     });

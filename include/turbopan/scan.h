@@ -21,6 +21,7 @@ struct Column {
   const std::int64_t* rows = nullptr;
   const Narrow* narrow = nullptr;  // the items of `data` once more
   int join = -1;
+  const ByKey* by_key = nullptr;  // and once more, by the keys of the join
 };
 
 // Steps over float64 values; int64 columns are converted. Operands are
@@ -119,8 +120,9 @@ bool group_in_order(const Scan& scan, const Column& key, const Order& order, boo
                     const std::vector<Column>& values, Buffer& groups, std::vector<Buffer>& out);
 
 // The first k rows in the stable order of a column, NaN last. False when
-// fewer than k are not NaN.
-bool first_in_order(const void* values, bool integer, std::int64_t n, const Codes& codes, bool ascending,
+// fewer than k are not NaN, or when k is too large for it without `codes`,
+// which may be null.
+bool first_in_order(const void* values, bool integer, std::int64_t n, const Codes* codes, bool ascending,
                     std::int64_t k, std::int64_t* rows);
 
 }  // namespace turbopan::algo

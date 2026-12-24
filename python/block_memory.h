@@ -124,6 +124,28 @@ class KnownReferences {
   std::vector<Known> owners_, views_;
 };
 
+// What a weak reference points to; null if that is gone.
+inline py::object referent(py::handle ref) {
+  PyObject* target = nullptr;
+#if PY_VERSION_HEX >= 0x030D0000
+  if (PyWeakref_GetRef(ref.ptr(), &target) < 0) throw py::error_already_set();
+#else
+  target = PyWeakref_GetObject(ref.ptr());
+  if (target == Py_None) target = nullptr;
+  Py_XINCREF(target);
+#endif
+  return py::reinterpret_steal<py::object>(target);
+}
+
+// Takes the references to objects that are gone out of a list, as pandas does
+// itself after some hundred of them: every look at the list goes past them.
+inline void drop_dead(const py::list& references) {
+  py::list alive;
+  for (const py::handle ref : references)
+    if (referent(ref)) alive.append(ref);
+  if (PyList_SetSlice(references.ptr(), 0, PyList_GET_SIZE(references.ptr()), alive.ptr()) < 0) throw py::error_already_set();
+}
+
 // Whether nothing but the pandas blocks (and Indexes) that share the `refs` of
 // `block` can reach its memory. It then changes only after pandas looked at
 // `refs`.
@@ -140,23 +162,21 @@ inline bool only_in_blocks(const py::object& block) {
   std::vector<Held> held;
   const py::object refs = block.attr("refs");
   if (refs.is_none()) return false;
-  for (const py::handle ref : py::reinterpret_borrow<py::list>(refs.attr("referenced_blocks"))) {
-    PyObject* target = nullptr;
-#if PY_VERSION_HEX >= 0x030D0000
-    if (PyWeakref_GetRef(ref.ptr(), &target) < 0) throw py::error_already_set();
-    if (!target) continue;
-#else
-    target = PyWeakref_GetObject(ref.ptr());
-    if (!target || target == Py_None) continue;
-    Py_INCREF(target);
-#endif
-    const auto holder = py::reinterpret_steal<py::object>(target);
-    const bool exact = PyObject_TypeCheck(target, reinterpret_cast<PyTypeObject*>(block_type)) != 0;
+  const auto blocks = refs.attr("referenced_blocks").cast<py::list>();
+  std::size_t dead = 0;
+  for (const py::handle ref : blocks) {
+    const py::object holder = referent(ref);
+    if (!holder) {
+      ++dead;
+      continue;
+    }
+    const bool exact = PyObject_TypeCheck(holder.ptr(), reinterpret_cast<PyTypeObject*>(block_type)) != 0;
     const py::object values = holder.attr(exact ? "values" : "_data");
     const auto at = std::find_if(held.begin(), held.end(), [&](const Held& h) { return h.values == values.ptr(); });
     if (at == held.end()) held.push_back({values.ptr(), 1, exact});
     else at->holders += 1, at->exact = at->exact && exact;
   }
+  if (dead > 16) drop_dead(blocks);
   KnownReferences known;
   for (const Held& h : held)
     if (!known.follow(h.values, h.holders, h.exact)) return false;

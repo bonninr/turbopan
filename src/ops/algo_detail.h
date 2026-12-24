@@ -42,6 +42,20 @@ void run_chunks(int chunks, i64 n, F&& f) {
   parallel_run(chunks, [&](int t) { f(t, n * t / chunks, n * (t + 1) / chunks); });
 }
 
+// The least and the most of n > 0 integers.
+inline std::pair<i64, i64> ends_of(const i64* v, i64 n) {
+  const int chunks = chunk_count(n);
+  std::vector<std::pair<i64, i64>> ends(static_cast<size_t>(chunks));
+  run_chunks(chunks, n, [&](int t, i64 lo, i64 hi) {
+    i64 a = v[lo], b = a;
+    for (i64 i = lo; i < hi; ++i) a = std::min(a, v[i]), b = std::max(b, v[i]);
+    ends[static_cast<size_t>(t)] = {a, b};
+  });
+  auto [least, most] = ends[0];
+  for (const auto& [a, b] : ends) least = std::min(least, a), most = std::max(most, b);
+  return {least, most};
+}
+
 template <class T>
 T* as(Buffer& b) {
   return static_cast<T*>(b.data());
@@ -98,11 +112,12 @@ inline void stream_store(T* dst, T value) {
 #endif
 }
 
+// Size of the last-level cache that a core can use, and of all of them.
+i64 last_cache_bytes();
+i64 all_cache_bytes();
+
 // Output of this many bytes is written past the cache.
 constexpr i64 kStreamBytes = i64{4} << 20;
-
-// Size of the last-level cache that a core can use.
-i64 last_cache_bytes();
 
 inline bool line_aligned(const void* p) { return reinterpret_cast<std::uintptr_t>(p) % 64 == 0; }
 
