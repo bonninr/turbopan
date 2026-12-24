@@ -29,6 +29,7 @@ i64 last_cache_bytes() {
   }();
   return bytes;
 }
+i64 all_cache_bytes() { return last_cache_bytes() * last_caches(); }
 }  // namespace detail
 
 using namespace detail;
@@ -120,11 +121,10 @@ bool elementwise(int op, bool integer, const void* a, bool a_scalar, const void*
   const bool cmp = simd::compares(op);
   const bool scalar = a_scalar || b_scalar;
   const i64 out_size = cmp ? 1 : 8;
-  // What does not fit in the last cache leaves it before anybody reads it
-  // again: such results are written past it, which saves reading their memory.
-  const bool stream = !cmp && n * 8 * (scalar ? 2 : 3) > last_cache_bytes() && line_aligned(out);
-  // In cache, two-array arithmetic is not worth the threads.
-  const int chunks = !cmp && !scalar && !stream ? 1 : chunk_count(n, 1 << 16);
+  // What does not fit in the last caches leaves them before anybody reads it
+  // again: such results are written past them, which saves reading their memory.
+  const bool stream = !cmp && n * 8 * (scalar ? 2 : 3) > all_cache_bytes() / 2 && line_aligned(out);
+  const int chunks = chunk_count(n, 1 << 16);
   alignas(64) u64 fixed[kBlock];
   if (scalar) {
     u64 v;
@@ -135,7 +135,7 @@ bool elementwise(int op, bool integer, const void* a, bool a_scalar, const void*
     // 64-element edges keep every chunk's output on its own cache lines.
     const auto edge = [&](int c) { return c >= chunks ? n : (n * c / chunks) & ~i64{63}; };
     const i64 lo = edge(t), hi = edge(t + 1);
-    const i64 step = scalar || stream ? kBlock : i64{1} << 19;  // longer runs the kernels would stream
+    const i64 step = scalar || stream ? kBlock : i64{1} << 19;
     alignas(64) u64 stage[kBlock];
     for (i64 i = lo; i < hi; i += step) {
       const bool staged = stream && hi - i >= kBlock;

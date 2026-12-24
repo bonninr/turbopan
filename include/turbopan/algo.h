@@ -118,11 +118,17 @@ std::vector<std::int64_t> within(const void* values, bool integer, std::int64_t 
 // Returns the new row length.
 std::int64_t filter8(const void* src, const std::uint8_t* mask, std::int64_t rows, std::int64_t n, Buffer& out);
 
-// The same into memory from allocate(rows * items kept); null gives up (-1).
-// Each task passes what it keeps, in small runs, to a visitor of its own.
+// The same for any columns of n items in one go. allocate(items kept) sets
+// their `out`, or returns false to give up (-1). What is kept of a column with
+// `visit` goes to a visitor as well, in small runs, each task having its own.
+struct Filter8 {
+  const void* src;
+  bool visit;
+  void* out;
+};
 using Filter8Visitor = std::function<void(const std::int64_t* kept, std::int64_t count)>;
-std::int64_t filter8(const void* src, const std::uint8_t* mask, std::int64_t rows, std::int64_t n,
-                     const std::function<void*(std::int64_t)>& allocate,
+std::int64_t filter8(std::vector<Filter8>& columns, const std::uint8_t* mask, std::int64_t n,
+                     const std::function<bool(std::int64_t)>& allocate,
                      const std::function<Filter8Visitor()>& make_visitor);
 
 struct Reduced {

@@ -11,11 +11,13 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "turbopan/algo.h"
 #include "turbopan/parallel.h"
 #include "turbopan/strings.h"
+#include "memory_kernels.h"
 #include "numpy_kernels.h"
 
 namespace turbopan_py {
@@ -187,6 +189,37 @@ class RefAdder {
   Entry cache_[kSize];
 };
 
+// A new object array whose items are about to be written, all of them. Its
+// references belong to numpy from finish() on; without that it is dropped.
+class NewObjects {
+ public:
+  explicit NewObjects(const std::vector<py::ssize_t>& shape) {
+    bool& open = detail_memory::without_zeros();
+    open = true;
+    try {
+      array_ = py::array(py::dtype("O"), shape);
+    } catch (...) {
+      open = false;
+      throw;
+    }
+    // Memory from elsewhere holds NULL; overwriting anything else would leak it.
+    ok_ = !std::exchange(open, false) || array_.size() == 0 || !items()[0];
+  }
+  NewObjects(const NewObjects&) = delete;
+  NewObjects& operator=(const NewObjects&) = delete;
+  ~NewObjects() {
+    if (array_ && ok_) std::memset(static_cast<void*>(items()), 0, static_cast<std::size_t>(array_.nbytes()));
+  }
+
+  bool ok() const { return ok_; }
+  PyObject** items() { return static_cast<PyObject**>(array_.mutable_data()); }
+  py::array finish() { return std::move(array_); }
+
+ private:
+  py::array array_;
+  bool ok_ = false;
+};
+
 // Takes along the last axis of a 1-D or 2-D object array; -1 gives `fill`
 // when allow_fill is set. Returns (status, result) like take().
 inline py::tuple take_objects(const py::array& src, const Int64Array& idx, const py::object& fill, bool allow_fill) {
@@ -201,62 +234,96 @@ inline py::tuple take_objects(const py::array& src, const Int64Array& idx, const
   std::vector<py::ssize_t> shape;
   if (src.ndim() == 2) shape.push_back(rows);
   shape.push_back(n);
-  py::array result(src.dtype(), shape);  // numpy owns the references
-  const std::int64_t total = rows * n;
-  auto** out = static_cast<PyObject**>(result.mutable_data());
-  // numpy hands out NULL slots; overwriting anything else would leak it.
-  if (total > 0 && out[0] != nullptr) return py::make_tuple(2, result);
+  NewObjects result(shape);
+  if (!result.ok()) return py::make_tuple(2, py::none());
 
   PyObject* fill_ptr = fill.ptr();
-  const auto status = algo::take(src.data(), sizeof(PyObject*), rows, n_src, idx.data(), n, allow_fill, &fill_ptr, out);
-  if (status == algo::TakeStatus::OutOfBounds) {
-    std::memset(static_cast<void*>(out), 0, static_cast<std::size_t>(total) * sizeof(PyObject*));
-  } else {
-    turbopan::parallel_for(total, 1 << 14, [&](std::int64_t lo, std::int64_t hi) {
-      RefAdder refs;
-      for (std::int64_t i = lo; i < hi; ++i) refs.add(out[i]);
-    });
-  }
-  return py::make_tuple(static_cast<int>(status), result);
+  const auto status = algo::take(src.data(), sizeof(PyObject*), rows, n_src, idx.data(), n, allow_fill, &fill_ptr, result.items());
+  if (status == algo::TakeStatus::OutOfBounds) return py::make_tuple(2, py::none());
+  auto** out = result.items();
+  turbopan::parallel_for(rows * n, 1 << 14, [&](std::int64_t lo, std::int64_t hi) {
+    RefAdder refs;
+    for (std::int64_t i = lo; i < hi; ++i) refs.add(out[i]);
+  });
+  return py::make_tuple(static_cast<int>(status), result.finish());
 }
 
-// Keeps the masked positions along the last axis of a 1-D or 2-D object
-// array; None if it cannot.
-inline py::object filter_objects(const py::array& src, const py::array& mask) {
+// Keeps the masked positions along the last axis of several 1-D or 2-D arrays
+// of 8-byte items, objects too, in one pass over the rows. None for those that
+// it cannot take.
+inline py::list filter_arrays(const py::list& arrays, const py::array& mask) {
+  struct Taken {
+    std::size_t place;
+    py::array src;
+    std::int64_t rows;
+    std::size_t first;  // of its columns
+    std::unique_ptr<NewObjects> objects;
+    turbopan::Buffer numbers;
+  };
+  const std::uint8_t* m = mask_data(mask);
+  const std::int64_t n = mask.size();
+  py::list out;
+  std::vector<Taken> taken;
+  std::vector<algo::Filter8> columns;
+  bool objects = false;
+  for (std::size_t k = 0; k < arrays.size(); ++k) {
+    out.append(py::none());
+    if (!py::isinstance<py::array>(arrays[k])) continue;
+    auto a = arrays[k].cast<py::array>();
+    const char kind = a.dtype().kind();
+    if (!(a.flags() & py::array::c_style) || a.ndim() < 1 || a.ndim() > 2 || a.itemsize() != 8 || kind == 'V' || !n) continue;
 #ifdef Py_GIL_DISABLED
-  return py::none();
+    if (kind == 'O') continue;
 #endif
-  require_contiguous(src, "filter_objects");
-  require_contiguous(mask, "filter_objects");
-  if (src.dtype().kind() != 'O' || src.ndim() < 1 || src.ndim() > 2)
-    throw py::type_error("filter_objects: expected a 1-D or 2-D object array");
-  if (mask.dtype().kind() != 'b' || mask.ndim() != 1) throw py::type_error("filter_objects: expected a 1-D bool mask");
-  const std::int64_t rows = src.ndim() == 2 ? src.shape(0) : 1, n = src.shape(src.ndim() - 1);
-  if (n != mask.size()) throw py::value_error("filter_objects: length mismatch");
-  if (rows == 0 || n == 0) return py::none();
-  py::array result;
-  const auto allocate = [&](std::int64_t items) -> void* {
+    if (a.shape(a.ndim() - 1) != n) throw py::value_error("filter_arrays: length mismatch");
+    const std::int64_t rows = a.ndim() == 2 ? a.shape(0) : 1;
+    if (!rows) continue;
+    objects |= kind == 'O';
+    taken.push_back({k, a, rows, columns.size(), nullptr, {}});
+    for (std::int64_t r = 0; r < rows; ++r) columns.push_back({static_cast<const std::int64_t*>(a.data()) + r * n, kind == 'O', nullptr});
+  }
+  if (taken.empty()) return out;
+  const auto shape_of = [](const Taken& x, std::int64_t kept) {
     std::vector<py::ssize_t> shape;
-    if (src.ndim() == 2) shape.push_back(rows);
-    shape.push_back(items / rows);
-    result = py::array(src.dtype(), shape);  // numpy owns the references
-    auto** out = static_cast<PyObject**>(result.mutable_data());
-    // numpy hands out NULL slots; overwriting anything else would leak it.
-    return items > 0 && out[0] != nullptr ? nullptr : out;
+    if (x.src.ndim() == 2) shape.push_back(x.rows);
+    shape.push_back(kept);
+    return shape;
+  };
+  const auto allocate = [&](std::int64_t kept) {
+    for (Taken& x : taken) {
+      std::int64_t* to = nullptr;
+      if (columns[x.first].visit) {
+        x.objects = std::make_unique<NewObjects>(shape_of(x, kept));
+        if (!x.objects->ok()) return false;
+        to = reinterpret_cast<std::int64_t*>(x.objects->items());
+      } else {
+        x.numbers = output_buffer(x.rows * kept, 8);
+        to = static_cast<std::int64_t*>(x.numbers.data());
+      }
+      for (std::int64_t r = 0; r < x.rows; ++r) columns[x.first + static_cast<std::size_t>(r)].out = to + r * kept;
+    }
+    return true;
   };
   const auto make_visitor = []() -> algo::Filter8Visitor {
     return [refs = std::make_shared<RefAdder>()](const std::int64_t* kept, std::int64_t count) {
       for (std::int64_t i = 0; i < count; ++i) refs->add(reinterpret_cast<PyObject*>(kept[i]));
     };
   };
-  const auto* m = static_cast<const std::uint8_t*>(mask.data());
-  // The GIL stays held: other threads count references without atomics.
-  if (algo::filter8(src.data(), m, rows, n, allocate, make_visitor) < 0) return py::none();
-  return result;
+  std::int64_t kept = 0;
+  if (objects) {  // the GIL stays: other threads count references without atomics
+    kept = algo::filter8(columns, m, n, allocate, make_visitor);
+  } else {
+    py::gil_scoped_release nogil;
+    kept = algo::filter8(columns, m, n, allocate, make_visitor);
+  }
+  if (kept < 0) return out;
+  for (Taken& x : taken)
+    out[x.place] = x.objects ? x.objects->finish() : buffer_to_numpy(std::move(x.numbers), x.src.dtype(), shape_of(x, kept));
+  return out;
 }
 
 inline void bind_object_kernels(py::module_& m) {
-  m.def("filter_objects", &filter_objects, py::arg("values"), py::arg("mask"));
+  m.def("filter_arrays", &filter_arrays, py::arg("arrays"), py::arg("mask"));
   m.def("set_na", [](const py::object& na) { na_object() = py::object(na).release().ptr(); });
   m.def("factorize_objects", &factorize_objects, py::arg("values"), py::arg("sort") = false,
         py::arg("other") = py::none());

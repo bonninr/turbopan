@@ -95,13 +95,21 @@ def whole_pieces(manager):
     return [(block, block.mgr_locs) for block in manager.blocks]
 
 
-def _filter_objects(values, mask):
-    """The masked items of an object or plain string array, or None."""
-    objects = values._ndarray if type(values) is StringArray else values
-    if type(objects) is not np.ndarray or objects.dtype != object or not objects.flags.c_contiguous:
-        return None
-    found = kernels.filter_objects(objects, mask)
-    return found if found is None or objects is values else values._from_backing_data(found)
+def filter_blocks(blocks, mask):
+    """What a mask keeps of the values of blocks, in one pass over the rows;
+    None for those that take row numbers."""
+    arrays = []
+    for block in blocks:
+        values = block.values
+        if type(values) is StringArray:
+            values = values._ndarray
+        plain = type(values) is np.ndarray and values.dtype.kind in "fiuO" and values.dtype.isnative
+        arrays.append(values if plain else None)
+    found = kernels.filter_arrays(arrays, mask)
+    for k, block in enumerate(blocks):
+        if found[k] is not None and type(block.values) is StringArray:
+            found[k] = block.values._from_backing_data(found[k])
+    return found
 
 
 def gather(pieces, rows, missing):
@@ -110,18 +118,14 @@ def gather(pieces, rows, missing):
     8-byte columns stream through a filter without its row numbers."""
     rows = rows if type(rows) is Rows else Rows(link=rows)
     mask = rows.mask()
-    plain, fills, streamed = [], [], {}
+    if any(block.dtype == np.void for block, _ in pieces):
+        return None
+    streamed = [None] * len(pieces) if mask is None else filter_blocks([block for block, _ in pieces], mask)
+    plain, fills = [], []
     for k, (block, _) in enumerate(pieces):
-        if block.dtype == np.void:
-            return None
-        if _is_numeric(block.values):
-            if mask is not None and block.dtype.itemsize == 8:
-                streamed[k] = kernels.filter(block.values, mask)
-                continue
+        if streamed[k] is None and _is_numeric(block.values):
             plain.append(block.values)
             fills.append(np.array(np.nan, dtype=block.dtype) if block.dtype.kind == "f" else None)
-        elif mask is not None:
-            streamed[k] = _filter_objects(block.values, mask)
     taken = iter(())
     if plain:
         status, out = kernels.take_frame(plain, fills, rows.array())
@@ -130,7 +134,7 @@ def gather(pieces, rows, missing):
         taken = iter(out)
     blocks = []
     for k, (block, placement) in enumerate(pieces):
-        values = streamed.get(k)
+        values = streamed[k]
         if values is None and _is_numeric(block.values):
             values = next(taken)
         if values is None:  # another kind of array, or one that -1 turns into objects
@@ -400,11 +404,11 @@ class _Frame:
             self._numbers = numbers, places
         return self._numbers
 
-    def sources(self, rows):
-        """The parts, also of a frame already made."""
+    def sources(self, manager):
+        """The parts, also of a frame already made. `manager` has its rows."""
         if self.blocks is None:
-            return self.parts
-        axes = [_any_index(self.width), _any_index(rows)]
+            return self.parts  # how many rows there are may still have to be counted
+        axes = [_any_index(self.width), _any_index(manager.shape[1])]
         manager = BlockManager(tuple(_view(b) for b in self.blocks), axes, verify_integrity=False)
         return [_Part(manager, np.arange(self.width))]
 
@@ -579,7 +583,7 @@ class LazyBlockManager(BlockManager):
 
     # -- lazy again ------------------------------------------------------------
     def _parts(self):
-        return self._state.sources(self.shape[1])
+        return self._state.sources(self)
 
     def copy(self, *, deep):
         axes = [axis.view() for axis in _raw_axes(self)]

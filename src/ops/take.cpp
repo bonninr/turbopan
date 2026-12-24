@@ -55,14 +55,14 @@ TakeStatus take_columns(const TakeColumn* columns, i64 ncols, i64 n_src, const i
   const auto index = [idx](i64 i) { return static_cast<u64>(idx[i]); };
   std::atomic<bool> missing{false}, outside{false};
   std::vector<const TakeColumn*> near_columns;
-  if (Gather::pays(n, n_src, widest) && jumps(index, n, widest)) {
+  if (Gather::pays(n, n_src, widest, ncols) && jumps(index, n, widest)) {
     Gather gather;
     const TakeStatus status = gather.plan(n, n_src, index);
     if (status == TakeStatus::OutOfBounds || (status == TakeStatus::Missing && !allow_fill)) return TakeStatus::OutOfBounds;
     missing = status == TakeStatus::Missing;
     for (i64 c = 0; c < ncols; ++c) {
       const TakeColumn& col = columns[c];
-      if (!Gather::pays(n, n_src, col.item_size)) {
+      if (!Gather::pays(n, n_src, col.item_size, ncols)) {
         near_columns.push_back(&col);
         continue;
       }
@@ -229,7 +229,8 @@ class Appender {
       held_ = 0;
       return;
     }
-    const i64 head = std::min(held_, -at_ & 7);  // up to the next line
+    const auto address = reinterpret_cast<std::uintptr_t>(out_ + at_);
+    const i64 head = std::min(held_, static_cast<i64>((64 - address % 64) % 64 / 8));  // up to the next line
     if (head > 0) {
       std::memcpy(out_ + at_, stage_, static_cast<size_t>(head) * 8);
       at_ += head;
@@ -284,35 +285,38 @@ i64 nonzero(const std::uint8_t* mask, i64 n, Buffer& out) {
 }
 
 i64 filter8(const void* src, const std::uint8_t* mask, i64 rows, i64 n, Buffer& out) {
-  const auto allocate = [&](i64 items) -> void* {
-    out = make<i64>(items);
-    return as<i64>(out);
+  std::vector<Filter8> columns;
+  for (i64 r = 0; r < rows; ++r) columns.push_back({static_cast<const i64*>(src) + r * n, false, nullptr});
+  const auto allocate = [&](i64 kept) {
+    out = make<i64>(rows * kept);
+    for (i64 r = 0; r < rows; ++r) columns[static_cast<size_t>(r)].out = as<i64>(out) + r * kept;
+    return true;
   };
-  return filter8(src, mask, rows, n, allocate, nullptr);
+  return filter8(columns, mask, n, allocate, nullptr);
 }
 
-i64 filter8(const void* src, const std::uint8_t* mask, i64 rows, i64 n, const std::function<void*(i64)>& allocate,
+i64 filter8(std::vector<Filter8>& columns, const std::uint8_t* mask, i64 n, const std::function<bool(i64)>& allocate,
             const std::function<Filter8Visitor()>& make_visitor) {
-  const int chunks = chunk_count(n);
+  const int chunks = chunk_count(n), count = static_cast<int>(columns.size());
   const std::vector<i64> offsets = mask_offsets(mask, n, chunks);
   const i64 total = offsets.back();
-  i64* const out = static_cast<i64*>(allocate(rows * total));
-  if (!out && rows * total > 0) return -1;
-  const i64* s = static_cast<const i64*>(src);
-  const bool past = rows * total * 8 >= kStreamBytes;
+  if (!allocate(total)) return -1;
+  const bool past = count * total * 8 >= kStreamBytes;
   const auto fn = simd::loops().keep;
-  parallel_run(static_cast<int>(rows * chunks), [&](int task) {
-    const i64 row = task / chunks, t = task % chunks;
-    const i64 lo = n * t / chunks, hi = n * (t + 1) / chunks;
-    const i64* sr = s + row * n;
+  // The columns of a chunk one after the other: the thread that counted its
+  // rows has some of them at hand.
+  parallel_run(count * chunks, [&](int task) {
+    const Filter8& column = columns[static_cast<size_t>(task % count)];
+    const i64 t = task / count, lo = n * t / chunks, hi = n * (t + 1) / chunks;
+    const i64* src = static_cast<const i64*>(column.src);
     alignas(64) i64 stage[Appender::kStage];
-    Appender kept(stage, out, row * total + offsets[static_cast<size_t>(t)], past);
-    const Filter8Visitor visit = make_visitor ? make_visitor() : Filter8Visitor{};
+    Appender kept(stage, static_cast<i64*>(column.out), offsets[static_cast<size_t>(t)], past);
+    const Filter8Visitor visit = column.visit ? make_visitor() : Filter8Visitor{};
     for (i64 i = lo; i < hi; i += kBlock)
       kept.append([&](i64* o) {
-        const i64 count = fn(sr + i, mask + i, std::min(kBlock, hi - i), o);
-        if (visit) visit(o, count);
-        return count;
+        const i64 items = fn(src + i, mask + i, std::min(kBlock, hi - i), o);
+        if (visit) visit(o, items);
+        return items;
       });
     kept.finish();
   });

@@ -338,6 +338,30 @@ TEST(mask_kernels) {
       for (std::size_t i = 0, m = kept.size(); i < m; ++i) kept.push_back(~kept[i]);
       CHECK_EQ(algo::filter8(two.data(), mask.data(), 2, n, b), static_cast<i64>(pos.size()));
       CHECK(std::equal(kept.begin(), kept.end(), static_cast<const i64*>(b.data())));
+      // Columns apart, the visited one off the cache line.
+      std::vector<algo::Filter8> columns = {{two.data(), false, nullptr}, {two.data() + n, true, nullptr}, {v.data(), false, nullptr}};
+      std::vector<std::vector<i64>> outs(3, std::vector<i64>(pos.size() + 2, 9));
+      std::atomic<i64> seen{0};
+      const auto allocate = [&](i64 items) {
+        CHECK_EQ(items, static_cast<i64>(pos.size()));
+        for (std::size_t c = 0; c < 3; ++c) columns[c].out = outs[c].data() + c % 2;
+        return true;
+      };
+      const auto visitor = [&]() -> algo::Filter8Visitor {
+        return [&seen](const i64* items, i64 count) {
+          for (i64 i = 0; i < count; ++i) seen += items[i] & 0xFF;
+        };
+      };
+      CHECK_EQ(algo::filter8(columns, mask.data(), n, allocate, visitor), static_cast<i64>(pos.size()));
+      i64 want = 0;
+      for (std::size_t i = 0; i < pos.size(); ++i) want += ~kept[i] & 0xFF;
+      CHECK_EQ(seen.load(), want);
+      for (std::size_t c = 0; c < 3; ++c) {
+        const auto first = kept.begin() + static_cast<i64>(c == 1 ? pos.size() : 0);
+        CHECK(std::equal(first, first + static_cast<i64>(pos.size()), outs[c].begin() + c % 2));
+        CHECK_EQ(outs[c][pos.size() + c % 2], 9);  // nothing written past the end
+      }
+      CHECK_EQ(algo::filter8(columns, mask.data(), n, [](i64) { return false; }, visitor), -1);
     }
   }
 }

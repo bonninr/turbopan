@@ -1115,10 +1115,9 @@ def _frame_rows_with_mask(self, key):
     if type(self) is not pd.DataFrame:
         return self.take(rows, axis=0)
     blocks = []
-    for block in self._mgr.blocks:
-        values = block.values
-        if _is_plain(values) and values.dtype.itemsize == 8 and values.dtype.kind in "fiu" and values.flags.c_contiguous:
-            blocks.append(block.make_block_same_class(kernels.filter(values, key), block.mgr_locs))
+    for block, values in zip(self._mgr.blocks, fast_numbers.filter_blocks(self._mgr.blocks, key)):
+        if values is not None:
+            blocks.append(block.make_block_same_class(values, block.mgr_locs))
         else:
             blocks.append(block.take_nd(rows, axis=1, fill_value=block.fill_value))
     axes = [self._mgr.axes[0], take_index(self._mgr.axes[1], rows)]

@@ -227,10 +227,12 @@ bool jumps(Index&& index, i64 n, size_t item) {
 // region fits in the L2 cache.
 class Gather {
  public:
-  // Whether n random reads of `item` bytes each, out of n_src rows, are worth it.
-  static bool pays(i64 n, i64 n_src, size_t item) {
+  // Whether n random reads of `item` bytes each, out of n_src rows of so many
+  // columns, are worth it.
+  static bool pays(i64 n, i64 n_src, size_t item, i64 columns = 1) {
     const ClusterLimits& limits = cluster_limits();
-    return n >= limits.rows && n >= n_src / 8 && n_src > 0 && n_src * static_cast<i64>(item) > limits.bytes &&
+    const i64 bytes = n_src * static_cast<i64>(item);
+    return n >= limits.rows && n >= n_src / 8 && n_src > 0 && (bytes > limits.bytes || bytes * columns > 3 * limits.bytes) &&
            ((n_src - 1) >> kMaxBits) < Clusters::kMax - 2;
   }
 
