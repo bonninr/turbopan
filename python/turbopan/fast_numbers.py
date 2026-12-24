@@ -443,13 +443,13 @@ def _settle(manager):
     with _LOCK:
         if type(manager) is LazyBlockManager:
             state = manager._state
+            blocks = _made_blocks(manager)
             manager.axes  # made as well
-            blocks = tuple(_view(b) for b in state.make())
             numbers, places = state.numbers()
             _blocks_slot.__set__(manager, blocks)
             manager._blknos, manager._blklocs = numbers.copy(), places.copy()
             manager.__class__ = BlockManager
-            del manager._state
+            del manager._state, manager._made
         elif type(manager) is LazySingleManager:
             blocks, axes = manager._made or (manager._column.make_1d(),), manager.axes
             manager.__class__ = SingleBlockManager
@@ -457,9 +457,16 @@ def _settle(manager):
             del manager._column, manager._made, manager._raw
 
 
+def _made_blocks(manager):
+    if manager._made is None:
+        manager._made = tuple(_view(b) for b in manager._state.make())
+    return manager._made
+
+
 def _lazy(state, axes):
     manager = libinternals.BlockManager.__new__(LazyBlockManager)
     manager._state = state
+    manager._made = None  # the blocks, while the index is still pending
     _axes_slot.__set__(manager, axes)
     return manager
 
@@ -478,6 +485,9 @@ class LazyBlockManager(BlockManager):
 
     @property
     def blocks(self):
+        with _LOCK:
+            if type(self) is LazyBlockManager and type(_raw_axes(self)[1]) is PendingIndex:
+                return _made_blocks(self)
         _settle(self)
         return self.blocks
 
@@ -720,7 +730,7 @@ class LazyBlockManager(BlockManager):
 
     def _replace(self, parts, items):
         """Other columns, for this manager only."""
-        self._state = _Frame(parts)
+        self._state, self._made = _Frame(parts), None
         _axes_slot.__set__(self, [items, _raw_axes(self)[1]])
 
 

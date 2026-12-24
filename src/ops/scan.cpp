@@ -115,7 +115,7 @@ bool evaluate(const Expression& e, i64 n, void* out) {
   if (!plan.ok || e.steps.empty()) return false;
   const Scan scan{n, {}, {}};
   const Asked asked(scan);
-  const bool cmp = compares(e), stream = !cmp && n >= (i64{1} << 20);
+  const bool cmp = compares(e), stream = !cmp && n * 8 >= kStreamBytes;
   run_blocks(n, block_parts(n, i64{64} * kBlock), [&](int, i64 first, i64 last) {
     Rows rows(asked);
     Evaluator values(e, plan);

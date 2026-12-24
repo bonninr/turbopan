@@ -156,7 +156,7 @@ class RefAdder {
   }
   void add(PyObject* o) {
     if (!o) return;
-    Entry& e = cache_[(reinterpret_cast<std::uintptr_t>(o) >> 4) & (kSize - 1)];
+    Entry& e = cache_[slot(reinterpret_cast<std::uintptr_t>(o))];
     if (e.object != o) {
       flush(e);
       e.object = o;
@@ -165,7 +165,8 @@ class RefAdder {
   }
 
  private:
-  static constexpr std::size_t kSize = 256;
+  static constexpr std::size_t kSize = 4096;  // 64 KB: a column of a few thousand distinct strings
+  static std::size_t slot(std::uintptr_t o) { return ((o >> 4) ^ (o >> 16)) & (kSize - 1); }
   struct Entry {
     PyObject* object = nullptr;
     std::int64_t count = 0;

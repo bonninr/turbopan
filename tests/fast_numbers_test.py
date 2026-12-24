@@ -341,7 +341,10 @@ def stays_lazy():
     assert type(m._mgr) is LazyBlockManager
     m.groupby("few")["v"].sum()
     assert type(m._mgr) is LazyBlockManager
-    m.isna()
+    m.isna()  # reads all columns, though not the index
+    assert type(m._mgr) is not LazyBlockManager or m._mgr._state.blocks is not None
+    m.index
+    m._mgr.blocks
     assert type(m._mgr) is not LazyBlockManager
 
 

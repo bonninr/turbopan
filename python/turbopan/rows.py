@@ -35,26 +35,29 @@ class Cell:
         return values if values.ndim == 1 else values[self.place]
 
 
+SAMPLE = -1  # the number of scans that only look at some rows
+
+
 class Reader:
     """Cells the way the kernels take them. One reader serves one scan."""
 
     __slots__ = ("turn", "_safe")
 
-    def __init__(self, sample=False):
-        self.turn = None if sample else packs.turn()  # a sample is no reason to make copies
+    def __init__(self, turn=None):
+        self.turn = packs.turn() if turn is None else turn
         self._safe = {}  # asked once per memory, before this scan has arrays on it
 
-    def _find(self, kind, cell):
-        if self.turn is None:
+    def _find(self, kind, cell, turn=None):
+        if self.turn == SAMPLE:  # no reason to make copies
             return packs.peek(kind, cell.block, cell.place)
         refs = cell.block.refs
         safe = self._safe.get(id(refs))
         if safe is None:
             safe = self._safe[id(refs)] = memory.safe(cell.block)
-        return packs.find(kind, cell.block, cell.place, self.turn, safe)
+        return packs.find(kind, cell.block, cell.place, self.turn if turn is None else turn, safe)
 
-    def codes(self, cell):
-        return self._find("codes", cell) if cell.rows is None else None
+    def codes(self, cell, turn=None):
+        return self._find("codes", cell, turn) if cell.rows is None else None
 
     def column(self, cell, plain=False):
         narrow = None if plain else self._find("narrow", cell)
@@ -67,7 +70,7 @@ class Reader:
             return columns, [1.0], [(_TIMES, 0, 1)]
         return columns, list(scalars), list(steps)
 
-    def condition(self, condition):
+    def condition(self, condition, turn):
         kind = condition[0]
         if kind == "mask":
             return "mask", condition[1].values
@@ -76,12 +79,12 @@ class Reader:
         _, cell, op, bound = condition
         if cell.rows is not None:
             return "compare", self.column(cell), None, op, bound
-        codes = self.codes(cell)
+        codes = self.codes(cell, turn)
         return "compare", self.column(cell, plain=True), codes, op, bound
 
-    def clause(self, clause):
+    def clause(self, clause, turn=None):
         conditions, program = clause
-        return tuple([self.condition(c) for c in conditions]), program
+        return tuple([self.condition(c, turn) for c in conditions]), program
 
 
 def _cells(condition):
@@ -113,12 +116,13 @@ class Kept:
     """The rows, of `n`, that pass all clauses and find what the joins require.
     A clause is (conditions, program): see kernels.scan_totals."""
 
-    __slots__ = ("n", "clauses", "joins", "share", "scans", "_size", "_mask", "_array", "_found", "__weakref__")
+    __slots__ = ("n", "clauses", "joins", "share", "scans", "turn", "_size", "_mask", "_array", "_found", "__weakref__")
 
     def __init__(self, n, clauses=(), joins=()):
         self.n, self.clauses = n, tuple(clauses)
         self.joins = tuple(joins)  # (key cell, kernels.Lookup, required)
         self.scans = 0
+        self.turn = packs.turn()  # all scans of these rows count as one use of their conditions
         self._size = self._mask = self._array = None
         self._found = {}  # join -> rows
         self.share = 1.0
@@ -126,19 +130,19 @@ class Kept:
 
     def estimate(self):
         """Sets `share`, about which part of the rows this is, by a sample."""
-        self.share = kernels.kept_share(self._as_asked(Reader(sample=True)))
+        self.share = kernels.kept_share(self._as_asked(Reader(SAMPLE)))
         return self.share
 
     def _as_asked(self, reader):
         joins = tuple([(reader.column(key), table, required) for key, table, required in self.joins])
-        return self.n, joins, tuple([reader.clause(c) for c in self.clauses])
+        return self.n, joins, tuple([reader.clause(c, self.turn) for c in self.clauses])
 
     def scan(self, reader):
         """The rows as the kernels take them."""
         with LOCK:
             if self._mask is None:
                 self.scans += 1
-                if self.scans > 1 and sum(_width(c) for conditions, _ in self.clauses for c in conditions) > 2:
+                if self.scans > 1 and self._is_wide():
                     self.mask()  # read again and again: one byte is cheaper
             if self._mask is None:
                 return self._as_asked(reader)
@@ -147,11 +151,16 @@ class Kept:
                 return self.n, joins, ()
             return self.n, joins, (((("mask", self._mask),), [0]),)
 
+    def _is_wide(self):
+        return sum(_width(c) for conditions, _ in self.clauses for c in conditions) > 2
+
     @property
     def size(self):
         with LOCK:
             if self._size is None:
-                if not self.clauses and not any(required for _, _, required in self.joins):
+                if self._mask is None and self.share * 8 >= 1 and self._is_wide():
+                    self.mask()  # who counts the rows reads them next
+                elif not self.clauses and not any(required for _, _, required in self.joins):
                     self._size = self.n
                 else:
                     self._size = kernels.kept_count(self.scan(Reader()))
