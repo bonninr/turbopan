@@ -626,6 +626,72 @@ def pending(shard, shards, count, bad):
     return count, bad
 
 
+def set_cell(name, value):
+    return lambda d: d.iloc.__setitem__((5, d.columns.get_loc(name)), value)
+
+
+def change_names(names):
+    return lambda d: setattr(d, "columns", names)
+
+
+# What a program may do to a frame between groupby(), [] and the aggregation.
+changes = {
+    "nothing": lambda d: None,
+    "cell": set_cell("a", 1e6),
+    "cells": lambda d: d.iloc.__setitem__((slice(0, 1000), 0), 1e6),
+    "column": lambda d: d.__setitem__("a", 1.0),
+    "key_cell": set_cell("few", 3),
+    "key": lambda d: d.__setitem__("few", 7),
+    "new": lambda d: d.__setitem__("new", 2.0),
+    "index": lambda d: setattr(d, "index", d.index + 5),
+    "delete": lambda d: d.__delitem__("a"),
+    "delete_key": lambda d: d.__delitem__("few"),
+    "swap": change_names(["b", "a", "few", "wide"]),
+    "swap_keys": change_names(["a", "b", "wide", "few"]),
+    "rename_key": change_names(["a", "b", "x", "wide"]),
+}
+
+
+def held_groups(shard, shards, count, bad):
+    r = np.random.default_rng(8)
+    n = fast_numbers.MIN_SCAN + 10_000  # whole frames wait from here on
+    columns = {"a": r.random(n), "b": r.random(n), "few": r.integers(0, 50, n), "wide": r.integers(0, n, n)}
+    picks = {"all": lambda g: g, "a": lambda g: g["a"], "[a]": lambda g: g[["a"]], "[b, a]": lambda g: g[["b", "a"]]}
+    calls = {h: (lambda g, h=h: getattr(g, h)()) for h in ("sum", "std", "cumsum")}
+    k = 0
+    for made in ("whole", "filtered"):
+        for name, change in changes.items():
+            for when in ("before", "after"):
+                for key in ("few", "wide"):
+                    for pick_name, pick in picks.items():
+                        k += 1
+                        if k % shards != shard:
+                            continue
+                        for how, call in calls.items():
+
+                            def f(d):
+                                if made == "filtered":
+                                    d = d[d["b"] > 0.3]
+                                g = d.groupby(key)
+                                if when == "before":
+                                    change(d)
+                                g = pick(g)
+                                if when == "after":
+                                    change(d)
+                                return call(g)
+
+                            count += 1
+                            tp.install(fast=False)
+                            expected = run(f, lambda: pd.DataFrame(columns))
+                            tp.install(fast=True)
+                            try:
+                                same(expected, run(f, lambda: pd.DataFrame(columns)), CLOSE)
+                            except AssertionError as e:
+                                bad += 1
+                                print("BAD held", made, name, when, key, pick_name, how, str(e).replace("\n", " ")[:200], flush=True)
+    return count, bad
+
+
 def mask_changes():
     """Changing the mask after the filter must not change the result."""
     tp.install(fast=True)
@@ -707,6 +773,7 @@ def main(shard, shards):
                 bad += 1
                 print("BAD arithmetic", name, str(e).replace("\n", " ")[:300], flush=True)
     count, bad = pending(shard, shards, count, bad)
+    count, bad = held_groups(shard, shards, count, bad)
     for check in (references, mask_changes):
         count += 1
         if not check():

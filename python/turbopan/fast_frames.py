@@ -284,9 +284,64 @@ def frame_groupby(self, by=None, level=None, *args, **kwargs):
     elif self._mgr.blocks[self._mgr.blknos[at]].dtype != _INT:
         return NotImplemented
     result = object.__new__(PendingFrameGroupBy)
-    held = self._constructor_from_mgr(self._mgr.copy(deep=False), axes=None).__finalize__(self)
+    if lazy:
+        held = self._constructor_from_mgr(self._mgr.copy(deep=False), axes=None).__finalize__(self)
+    else:
+        held = _Snapshot(self._mgr, {by: at})
     result.__dict__.update(_frame=self, _held=held, _by=by, _kwargs=kwargs)
     return result
+
+
+class _Snapshot:
+    """Some columns of an ordinary frame as they are now. pandas sees their
+    blocks shared, so it copies them before it writes."""
+
+    __slots__ = ("columns", "index", "blocks")
+
+    def __init__(self, manager, places, blocks=()):
+        self.columns, self.index = manager.items, manager.axes[1]
+        self.blocks = dict(blocks)
+        for name, at in places.items():
+            self.blocks[name] = fast_numbers._view(manager.blocks[manager.blknos[at]]), manager.blklocs[at]
+
+    def holds(self, manager):
+        """Whether the columns are still these ones, at the same places."""
+        if type(manager) is not fast_numbers.BlockManager or not _same_labels(manager.items, self.columns):
+            return False
+        for name, (block, row) in self.blocks.items():
+            at = manager.items.get_loc(name)
+            if manager.blklocs[at] != row or manager.blocks[manager.blknos[at]].values is not block.values:
+                return False
+        return True
+
+    def frame(self):
+        columns = {}
+        for name, (block, row) in self.blocks.items():
+            columns[name] = (block.values if block.values.ndim == 1 else block.values[row]).copy()
+        return pd.DataFrame(columns, index=self.index)
+
+
+def _same_labels(a, b):
+    return a.is_(b) or a.equals(b)
+
+
+def _unchanged(state):
+    """Whether the frame of a pending group-by still has the columns it had,
+    as far as the group-by holds them."""
+    manager, held = state["_frame"]._mgr, state["_held"]
+    if type(held) is _Snapshot:
+        return held.holds(manager)
+    if not _same_labels(manager.items, held._mgr.items):
+        return False
+    if type(manager) is type(held._mgr) and getattr(manager, "_state", None) is getattr(held._mgr, "_state", 0):
+        return True
+    return not isinstance(manager, LazyBlockManager) and _same_blocks(state["_frame"], held)
+
+
+def _same_index(state):
+    held, now = state["_held"], fast_numbers._raw_axes(state["_frame"]._mgr)[1]
+    before = held.index if type(held) is _Snapshot else fast_numbers._raw_axes(held._mgr)[1]
+    return before is now or isinstance(before, pd.Index) and before.is_(now)
 
 
 def _aggregation(how):
@@ -303,14 +358,13 @@ def _aggregation(how):
 
 
 def _aggregate(grouped, how):
-    frame, by, selection = grouped._frame, grouped._by, grouped.__dict__.get("_selection")
+    state = grouped.__dict__
+    if not _unchanged(state):
+        return None
+    frame, by, selection = state["_frame"], state["_by"], state.get("_selection")
     manager = frame._mgr
-    held = grouped._held._mgr
-    if type(manager) is LazyBlockManager:
-        if type(held) is not LazyBlockManager or manager._state is not held._state:
-            return None
-    else:
-        manager = fast_numbers.as_lazy(manager) if type(held) is type(manager) and _same_blocks(frame, grouped._held) else None
+    if type(manager) is not LazyBlockManager:
+        manager = fast_numbers.as_lazy(manager)
         if manager is None:
             return None
     items = manager.items
@@ -339,15 +393,18 @@ def _as_usual(grouped):
     if "_frame" not in state:
         return grouped
     frame, held, by, selection = state["_frame"], state["_held"], state["_by"], state.get("_selection")
-    same = type(frame._mgr) is type(held._mgr) and getattr(frame._mgr, "_state", None) is getattr(held._mgr, "_state", 0)
-    if same or not isinstance(frame._mgr, LazyBlockManager) and _same_blocks(frame, held):
+    column = type(selection) is str  # taken by pandas at once, with its index
+    if _unchanged(state) and (not column or _same_index(state)):
         usual = DataFrameGroupBy(obj=frame, keys=by, **state["_kwargs"])
     else:  # the frame was changed since: its columns, by the keys it had
-        usual = DataFrameGroupBy(obj=held, keys=by, **state["_kwargs"])
+        usual = DataFrameGroupBy(obj=held.frame() if type(held) is _Snapshot else held, keys=by, **state["_kwargs"])
         usual._grouper  # made from the old keys
-        usual.obj = frame
-    if selection is not None:
+        if not column:
+            usual.obj = frame
+    if column:
         usual = usual[selection]
+    elif selection is not None:  # a column that is gone since is missed later
+        usual = usual._gotitem(list(selection), ndim=2)
     grouped.__class__ = type(usual)
     state.clear()
     state.update(usual.__dict__)
@@ -381,12 +438,17 @@ class PendingFrameGroupBy(DataFrameGroupBy):
 
     def __getitem__(self, key):
         state = self.__dict__
-        if "_frame" in state and state.get("_selection") is None:
+        if "_frame" in state and state.get("_selection") is None and _unchanged(state):
             names = key if type(key) is list and key else [key]
-            items = state["_held"].columns
-            if all(type(k) is str and k in items for k in names) and len(set(names)) == len(names):
+            held = state["_held"]
+            if all(type(k) is str and k in held.columns for k in names) and len(set(names)) == len(names):
                 result = object.__new__(PendingFrameGroupBy if type(key) is list else PendingSeriesGroupBy)
-                result.__dict__.update(state, _selection=key)
+                if type(key) is str:
+                    if type(held) is _Snapshot:
+                        held = _Snapshot(state["_frame"]._mgr, {key: held.columns.get_loc(key)}, held.blocks)
+                    elif not _same_index(state):
+                        return _as_usual(self)[key]
+                result.__dict__.update(state, _held=held, _selection=key)
                 return result
         return _as_usual(self)[key]
 
