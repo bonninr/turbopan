@@ -101,6 +101,9 @@ inline void stream_store(T* dst, T value) {
 // Output of this many bytes is written past the cache.
 constexpr i64 kStreamBytes = i64{4} << 20;
 
+// Size of the last-level cache that a core can use.
+i64 last_cache_bytes();
+
 inline bool line_aligned(const void* p) { return reinterpret_cast<std::uintptr_t>(p) % 64 == 0; }
 
 // out[i] = item(i) over [lo, hi), past the cache where `stream` says so: that
