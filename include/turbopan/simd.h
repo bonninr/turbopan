@@ -33,6 +33,11 @@ struct Loops {
   std::int64_t (*keep)(const void* v, const std::uint8_t* pick, std::int64_t n, void* out);
   // The same with bit i of `pick` for item i.
   std::int64_t (*keep_bits)(const void* v, const std::uint64_t* pick, std::int64_t n, void* out);
+  std::int64_t (*keep_bits32)(const std::uint32_t* v, const std::uint64_t* pick, std::int64_t n, std::uint32_t* out);
+  // The numbers of the bits set in `words`, ascending. `out` needs room for 8 more.
+  std::int64_t (*places)(const std::uint64_t* bits, std::int64_t words, std::uint16_t* out);
+  // bits &= more; returns how many are left.
+  std::int64_t (*both)(std::uint64_t* bits, const std::uint64_t* more, std::int64_t words);
 
   // These write bit i for item i, and 0 for what is left of the last word.
   // v[i] op *bound, by the op from Eq on:
@@ -46,6 +51,9 @@ struct Loops {
   // Items of 1, 2 or 4 bytes, unsigned. out[i] = base + v[i]:
   void (*widen[3])(const void* v, std::int64_t base, std::int64_t n, std::int64_t* out);
   void (*offsets[3])(const void* v, std::uint32_t base, std::int64_t n, std::uint32_t* out);
+  // out[i] = v[i] - base, or `most` where that is more or does not fit.
+  // Returns the largest of them.
+  std::uint32_t (*slots)(const std::int64_t* v, std::int64_t base, std::uint32_t most, std::int64_t n, std::uint32_t* out);
   // out[i] = (base + v[i]) / unit, or NaN where v[i] is the largest item (of
   // 4 bytes: 2^31 - 1, the largest there is).
   void (*decimals[3])(const void* v, double base, double unit, std::int64_t n, double* out);

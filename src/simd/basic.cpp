@@ -1,11 +1,12 @@
 // Plain C++ in packs of eight, which compilers turn into the vectors that
 // every processor of the kind has: SSE2, or NEON on ARM.
+#include <bit>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <type_traits>
 
+#include "copy.h"
 #include "turbopan/simd.h"
 
 namespace turbopan::simd {
@@ -16,7 +17,7 @@ struct Eight {
   T v[8];
   static Eight load(const T* p) {
     Eight x;
-    std::memcpy(x.v, p, sizeof x.v);
+    TURBOPAN_COPY(x.v, p, sizeof x.v);
     return x;
   }
   static Eight all(T value) {
@@ -24,10 +25,11 @@ struct Eight {
     for (T& i : x.v) i = value;
     return x;
   }
-  void store(T* p) const { std::memcpy(p, v, sizeof v); }
+  void store(T* p) const { TURBOPAN_COPY(p, v, sizeof v); }
   void stream(T* p) const { store(p); }
 };
 inline void fence() {}
+inline int ones(std::uint64_t x) { return std::popcount(x); }
 
 template <class T, class F>
 inline Eight<T> each(const Eight<T>& x, const Eight<T>& y, F f) {
@@ -83,7 +85,8 @@ std::int64_t keep_items(const void* pv, const std::uint8_t* pick, std::int64_t n
   return at;
 }
 
-inline std::int64_t keep_eight(const std::int64_t* v, unsigned m, std::int64_t* out) {
+template <class T>
+inline std::int64_t keep_eight(const T* v, unsigned m, T* out) {
   std::int64_t at = 0;
   for (unsigned i = 0; i < 8; ++i) {
     out[at] = v[i];
@@ -109,10 +112,23 @@ void unbits(const std::uint8_t* p, int width, std::int64_t n, std::uint32_t* out
   for (std::int64_t i = 0; i < n; ++i) {
     const std::int64_t bit = i * width;
     std::uint32_t x;
-    std::memcpy(&x, p + bit / 8, sizeof x);
+    TURBOPAN_COPY(&x, p + bit / 8, sizeof x);
     out[i] = x >> (bit % 8) & mask;
   }
 }
+std::uint32_t slots(const std::int64_t* v, std::int64_t base, std::uint32_t top, std::int64_t n, std::uint32_t* out) {
+  const auto from = static_cast<std::uint64_t>(base);
+  std::uint32_t largest = 0;
+  for (std::int64_t i = 0; i < n; ++i) {
+    const std::uint64_t x = static_cast<std::uint64_t>(v[i]) - from;
+    const auto low = static_cast<std::uint32_t>(x);
+    const std::uint32_t slot = (x >> 32) == 0 && low < top ? low : top;
+    out[i] = slot;
+    largest = slot > largest ? slot : largest;
+  }
+  return largest;
+}
+
 #include "loops.inl"
 
 }  // namespace

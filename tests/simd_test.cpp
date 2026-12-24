@@ -1,4 +1,5 @@
 // Every version of the loops against plain C++, bit for bit.
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -126,6 +127,64 @@ void check_narrow(const Loops& l, int width, i64 n) {
   }
 }
 
+// Blocks of bits, as the scans use them.
+void check_blocks(const Loops& l) {
+  std::mt19937_64 random(13);
+  constexpr i64 kWords = 16, kItems = 64 * kWords;
+  std::vector<std::uint32_t> v(kItems + 8);
+  for (auto& x : v) x = static_cast<std::uint32_t>(random());
+  for (int part = 0; part <= 8; ++part) {
+    std::vector<std::uint64_t> bits(kWords), more(kWords);
+    for (auto* words : {&bits, &more})
+      for (auto& word : *words)
+        for (int i = 0; i < 64; ++i) word |= static_cast<std::uint64_t>(static_cast<int>(random() % 8) < part) << i;
+    if (part == 4) bits[3] = ~std::uint64_t{0}, bits[5] = 0;
+    for (const i64 n : {kItems, i64{1000}, i64{7}, i64{0}}) {
+      std::vector<std::uint32_t> got(kItems + 8, 9), want;
+      std::vector<std::uint64_t> in = bits;
+      for (i64 i = 0; i < kItems; ++i)
+        if (i >= n) in[static_cast<std::size_t>(i / 64)] &= ~(std::uint64_t{1} << i % 64);
+        else if (in[static_cast<std::size_t>(i / 64)] >> i % 64 & 1) want.push_back(v[static_cast<std::size_t>(i)]);
+      CHECK_EQ(l.keep_bits32(v.data(), in.data(), n, got.data()), static_cast<i64>(want.size()));
+      got.resize(want.size());
+      CHECK(got == want);
+    }
+    std::vector<std::uint16_t> at(kItems + 8, 9), at_want;
+    for (i64 i = 0; i < kItems; ++i)
+      if (bits[static_cast<std::size_t>(i / 64)] >> i % 64 & 1) at_want.push_back(static_cast<std::uint16_t>(i));
+    CHECK_EQ(l.places(bits.data(), kWords, at.data()), static_cast<i64>(at_want.size()));
+    at.resize(at_want.size());
+    CHECK(at == at_want);
+    std::vector<std::uint64_t> both = bits;
+    i64 count = 0;
+    for (std::size_t w = 0; w < both.size(); ++w)
+      for (int i = 0; i < 64; ++i) count += static_cast<i64>(bits[w] >> i & more[w] >> i & 1);
+    CHECK_EQ(l.both(both.data(), more.data(), kWords), count);
+    for (std::size_t w = 0; w < both.size(); ++w) CHECK(both[w] == (bits[w] & more[w]));
+  }
+  constexpr i64 kLow = std::numeric_limits<i64>::min(), kHigh = std::numeric_limits<i64>::max();
+  for (const i64 n : {i64{0}, i64{1}, i64{7}, i64{8}, i64{1000}, i64{1024}})
+    for (const i64 base : {i64{0}, i64{-3}, i64{1} << 40, kLow, kHigh - 10})
+      for (const std::uint32_t most : {0u, 9u, 70000u, 0x7FFFFFFFu, 0xFFFFFFFEu}) {
+        std::vector<i64> keys(static_cast<std::size_t>(n));
+        for (i64& x : keys) {
+          const i64 near[] = {base, static_cast<i64>(static_cast<std::uint64_t>(base) + most), static_cast<i64>(static_cast<std::uint64_t>(base) - 1),
+                              static_cast<i64>(static_cast<std::uint64_t>(base) + random() % (std::uint64_t{most} + 3)), kLow, kHigh,
+                              static_cast<i64>(random()), static_cast<i64>(static_cast<std::uint64_t>(base) + (std::uint64_t{1} << 32))};
+          x = near[random() % (n > 8 && n % 3 ? 8 : 4)];
+        }
+        std::vector<std::uint32_t> got(keys.size(), 9), want(keys.size());
+        std::uint32_t largest = 0;
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+          const std::uint64_t d = static_cast<std::uint64_t>(keys[i]) - static_cast<std::uint64_t>(base);
+          want[i] = d < most ? static_cast<std::uint32_t>(d) : most;
+          largest = std::max(largest, want[i]);
+        }
+        CHECK_EQ(l.slots(keys.data(), base, most, n, got.data()), largest);
+        CHECK(got == want);
+      }
+}
+
 void check_unbits(const Loops& l) {
   std::mt19937_64 random(11);
   for (int width = 1; width <= 25; ++width) {
@@ -147,7 +206,7 @@ void check_unbits(const Loops& l) {
 
 void check(const char* name) {
   const Loops* l = loops_named(name);
-  if (l) check_unbits(*l);
+  if (l) check_unbits(*l), check_blocks(*l);
   if (!l) {
     std::cout << "        " << name << " is not available here\n";
     return;

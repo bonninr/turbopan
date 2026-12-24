@@ -1,10 +1,10 @@
 #include <immintrin.h>
 
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <type_traits>
 
+#include "copy.h"
 #include "turbopan/simd.h"
 
 namespace turbopan::simd {
@@ -33,6 +33,7 @@ struct Eight<std::int64_t> {
 using D = Eight<double>;
 using I = Eight<std::int64_t>;
 inline void fence() { _mm_sfence(); }
+inline int ones(std::uint64_t x) { return static_cast<int>(_mm_popcnt_u64(x)); }
 
 inline D operator+(D x, D y) { return {_mm256_add_pd(x.a, y.a), _mm256_add_pd(x.b, y.b)}; }
 inline D operator-(D x, D y) { return {_mm256_sub_pd(x.a, y.a), _mm256_sub_pd(x.b, y.b)}; }
@@ -117,6 +118,8 @@ inline std::int64_t keep_eight(const std::int64_t* v, unsigned m, std::int64_t* 
   return at;
 }
 
+inline std::int64_t keep_eight(const std::uint32_t* v, unsigned m, std::uint32_t* out);
+
 inline std::uint64_t inside(const std::uint8_t* v, std::uint8_t first, std::uint8_t span) {
   const __m256i from = _mm256_set1_epi8(static_cast<char>(first)), most = _mm256_set1_epi8(static_cast<char>(span));
   const auto half = [&](const std::uint8_t* p) {
@@ -128,6 +131,13 @@ inline std::uint64_t inside(const std::uint8_t* v, std::uint8_t first, std::uint
 
 #include "unbits.inl"
 #include "loops.inl"
+
+inline std::int64_t keep_eight(const std::uint32_t* v, unsigned m, std::uint32_t* out) {
+  const __m256i order = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(kBitPlaces.at[m])));
+  const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(v));
+  _mm256_storeu_si256(reinterpret_cast<__m256i*>(out), _mm256_permutevar8x32_epi32(x, order));
+  return ones(m);
+}
 
 }  // namespace
 

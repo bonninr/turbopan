@@ -4,12 +4,27 @@
 //   struct Eight<T>: load, store, stream, all; + - * /; least, most; root
 //   bits(Op, x, y)  one bit per item for a comparison
 //   keep_items      the filter
-//   keep_eight      the same for eight items and eight bits
+//   keep_eight      the same for eight items of 8 or of 4 bytes, and eight bits
 //   inside          one bit per byte, of 64, that lies in a range
 //   unbits          numbers of a few bits each
+//   slots           places in a table
+//   ones            how many bits are set in a word
 //
 // Everything here has internal linkage: the linker must never swap the
 // version for one processor with that for another.
+
+// Which bits of a byte are set, one after the other.
+struct BitPlaces {
+  alignas(64) std::uint8_t at[256][8];
+  constexpr BitPlaces() : at{} {
+    for (unsigned b = 0; b < 256; ++b) {
+      unsigned k = 0;
+      for (unsigned i = 0; i < 8; ++i)
+        if (b >> i & 1) at[b][k++] = static_cast<std::uint8_t>(i);
+    }
+  }
+};
+constexpr BitPlaces kBitPlaces;
 
 constexpr std::int64_t kLongStore = std::int64_t{1} << 20;  // items; past the caches from here on
 
@@ -75,7 +90,7 @@ void binary(const void* pa, const void* pb, void* po, std::int64_t n) {
     std::int64_t i = 0;
     for (; i + 8 <= n; i += 8) {
       const std::uint64_t bytes = spread(bits<op>(Eight<T>::load(a + i), Eight<T>::load(b + i)));
-      std::memcpy(out + i, &bytes, 8);
+      TURBOPAN_COPY(out + i, &bytes, 8);
     }
     for (; i < n; ++i) out[i] = holds<op>(a[i], b[i]);
   }
@@ -134,9 +149,9 @@ void root(const double* v, double* out, std::int64_t n) {
   for (; i + 8 <= n; i += 8) root(D8::load(v + i)).store(out + i);
   if (i < n) {
     double last[8] = {};
-    std::memcpy(last, v + i, static_cast<std::size_t>(n - i) * 8);
+    TURBOPAN_COPY(last, v + i, static_cast<std::size_t>(n - i) * 8);
     root(D8::load(last)).store(last);
-    std::memcpy(out + i, last, static_cast<std::size_t>(n - i) * 8);
+    TURBOPAN_COPY(out + i, last, static_cast<std::size_t>(n - i) * 8);
   }
 }
 
@@ -144,37 +159,65 @@ void root(const double* v, double* out, std::int64_t n) {
 void isnan32(const float* v, std::uint8_t* out, std::int64_t n) {
   for (std::int64_t i = 0; i < n; ++i) {
     std::uint32_t b;
-    std::memcpy(&b, v + i, 4);
+    TURBOPAN_COPY(&b, v + i, 4);
     out[i] = (b & 0x7FFFFFFFu) > 0x7F800000u;
   }
 }
 
-std::int64_t keep_by_bits(const void* pv, const std::uint64_t* pick, std::int64_t n, void* po) {
-  const auto* v = static_cast<const std::int64_t*>(pv);
-  auto* out = static_cast<std::int64_t*>(po);
+template <class T>
+inline std::int64_t keep_by_bits_of(const T* v, const std::uint64_t* pick, std::int64_t n, T* out) {
   std::int64_t at = 0, i = 0;
   for (; i + 64 <= n; i += 64) {
     const std::uint64_t word = pick[i / 64];
     if (!word) continue;
     if (!~word) {
-      std::memcpy(out + at, v + i, 512);
+      TURBOPAN_COPY(out + at, v + i, 64 * sizeof(T));
       at += 64;
       continue;
     }
     for (int k = 0; k < 64; k += 8) at += keep_eight(v + i + k, static_cast<unsigned>(word >> k) & 0xFF, out + at);
   }
   for (; i < n; ++i) {
-    const std::int64_t x = v[i];
+    const T x = v[i];
     if (pick[i / 64] >> (i % 64) & 1) out[at++] = x;
   }
   return at;
+}
+std::int64_t keep_by_bits(const void* v, const std::uint64_t* pick, std::int64_t n, void* out) {
+  return keep_by_bits_of(static_cast<const std::int64_t*>(v), pick, n, static_cast<std::int64_t*>(out));
+}
+std::int64_t keep_by_bits32(const std::uint32_t* v, const std::uint64_t* pick, std::int64_t n, std::uint32_t* out) {
+  return keep_by_bits_of(v, pick, n, out);
+}
+
+std::int64_t places(const std::uint64_t* bits, std::int64_t words, std::uint16_t* out) {
+  std::int64_t at = 0;
+  for (std::int64_t w = 0; w < words; ++w) {
+    std::uint64_t word = bits[w];
+    for (auto base = static_cast<unsigned>(64 * w); word; word >>= 8, base += 8) {
+      const auto byte = static_cast<unsigned>(word & 0xFF);
+      const std::uint8_t* found = kBitPlaces.at[byte];
+      for (int i = 0; i < 8; ++i) out[at + i] = static_cast<std::uint16_t>(base + found[i]);
+      at += ones(byte);
+    }
+  }
+  return at;
+}
+
+std::int64_t both(std::uint64_t* bits, const std::uint64_t* more, std::int64_t words) {
+  std::int64_t count = 0;
+  for (std::int64_t w = 0; w < words; ++w) {
+    bits[w] &= more[w];
+    count += ones(bits[w]);
+  }
+  return count;
 }
 
 template <class T, Op op>
 void where(const void* pv, const void* pb, std::int64_t n, std::uint64_t* out) {
   const T* v = static_cast<const T*>(pv);
   T limit[8];
-  for (T& x : limit) std::memcpy(&x, pb, sizeof x);
+  for (T& x : limit) TURBOPAN_COPY(&x, pb, sizeof x);
   const auto bound = Eight<T>::load(limit);
   std::int64_t i = 0;
   for (; i + 64 <= n; i += 64) {
@@ -201,7 +244,7 @@ void bytes_to_bits(const std::uint8_t* v, std::int64_t n, std::uint64_t* out) {
   for (; i + 64 <= n; i += 64) out[i / 64] = inside(v + i, 1, 254);
   if (i < n) {
     std::uint8_t last[64] = {};
-    std::memcpy(last, v + i, static_cast<std::size_t>(n - i));
+    TURBOPAN_COPY(last, v + i, static_cast<std::size_t>(n - i));
     out[i / 64] = inside(last, 1, 254);
   }
 }
@@ -249,8 +292,8 @@ constexpr Loops table(const char* name) {
   return {name,
           {binary<double, Op::Add>, binary<double, Op::Sub>, binary<double, Op::Mul>, binary<double, Op::Div>, ROW(double)},
           {binary<std::int64_t, Op::Add>, binary<std::int64_t, Op::Sub>, binary<std::int64_t, Op::Mul>, nullptr, ROW(std::int64_t)},
-          sum, dot, extreme<true>, extreme<false>, root, isnan32, keep_items, keep_by_bits,
-          WHERE(double), WHERE(std::int64_t), between, bytes_to_bits, WIDTHS(widen), WIDTHS(offsets), WIDTHS(decimals), unbits, bins};
+          sum, dot, extreme<true>, extreme<false>, root, isnan32, keep_items, keep_by_bits, keep_by_bits32, places, both,
+          WHERE(double), WHERE(std::int64_t), between, bytes_to_bits, WIDTHS(widen), WIDTHS(offsets), slots, WIDTHS(decimals), unbits, bins};
 #undef WIDTHS
 #undef WHERE
 #undef ROW
