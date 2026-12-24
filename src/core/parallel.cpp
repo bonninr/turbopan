@@ -5,6 +5,10 @@
 #include <unistd.h>
 #endif
 
+#if !defined(_WIN32)
+#include <pthread.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -16,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -174,9 +179,22 @@ thread_local bool t_in_task = false;
 
 class ThreadPool {
  public:
+  // Never destroyed: joining threads while the process unloads can hang. A
+  // process made by fork has none of the threads, and maybe a lock that one of
+  // them held, so it starts over with a pool of its own.
   static ThreadPool& instance() {
-    static ThreadPool pool;
-    return pool;
+    ThreadPool* pool = current().load(std::memory_order_acquire);
+    if (pool) return *pool;
+    static std::mutex making;
+    std::lock_guard<std::mutex> lock(making);
+    if (pool = current().load(std::memory_order_acquire); !pool) {
+#if !defined(_WIN32)
+      static const int noted = pthread_atfork(nullptr, nullptr, [] { current().store(nullptr, std::memory_order_release); });
+      (void)noted;
+#endif
+      current().store(pool = new ThreadPool, std::memory_order_release);
+    }
+    return *pool;
   }
 
   int size() const { return static_cast<int>(threads_.size()) + 1; }
@@ -215,21 +233,20 @@ class ThreadPool {
  private:
   static constexpr int kSpins = 2000;
 
+  static std::atomic<ThreadPool*>& current() {
+    static std::atomic<ThreadPool*> pool{nullptr};
+    return pool;
+  }
+
   ThreadPool() {
     unsigned hw = std::thread::hardware_concurrency();
     if (hw == 0) hw = 1;
     const int extra = static_cast<int>(hw) - 1;
     threads_.reserve(static_cast<std::size_t>(extra));
-    for (int i = 0; i < extra; ++i) threads_.emplace_back([this, i] { worker(i + 1); });
-  }
-
-  ~ThreadPool() {
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      stop_ = true;
+    try {
+      for (int i = 0; i < extra; ++i) threads_.emplace_back([this, i] { worker(i + 1); });
+    } catch (const std::system_error&) {  // the system has no more threads to give
     }
-    cv_.notify_all();
-    for (auto& t : threads_) t.join();
   }
 
   ThreadPool(const ThreadPool&) = delete;
@@ -262,8 +279,7 @@ class ThreadPool {
       std::shared_ptr<Job> job;
       {
         std::unique_lock<std::mutex> lock(mutex_);
-        cv_.wait(lock, [&] { return generation_ != seen || stop_; });
-        if (stop_) return;
+        cv_.wait(lock, [&] { return generation_ != seen; });
         seen = generation_;
         job = job_;
       }
@@ -277,7 +293,6 @@ class ThreadPool {
   std::condition_variable cv_;
   std::condition_variable done_cv_;
   std::shared_ptr<Job> job_;
-  bool stop_ = false;
   std::uint64_t generation_ = 0;
 };
 

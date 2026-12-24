@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORES = os.cpu_count() or 1
-JOBS = [("allocator_test.py", {})]
+JOBS = [("allocator_test.py", {}), ("threads_test.py", {})]
 JOBS += [("fast_numbers_test.py", {}, str(i), "2") for i in range(2)]
 JOBS += [("fast_numbers_test.py", {"TURBOPAN_BITS": "1"}, str(i), "2") for i in range(2)]
 JOBS += [("packs_test.py", env) for env in ({}, {"TURBOPAN_PACKS": "0"}, {"TURBOPAN_BITS": "1"})]
