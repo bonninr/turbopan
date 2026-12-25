@@ -87,6 +87,20 @@ Single operations without fast mode, 1,000,000 rows (`python bench/bench_dropin.
 
 On an Intel Core i3-3220 (2012: 2 cores, 4 threads, SSE4.2 without AVX2) the same operations reach **5.97x** against pandas and **1.96x** against polars in its build for such processors. Highest against pandas: groupby rank 27.3x, str sort 19.0x. Lowest: `a < b` 0.99x, `a + b` 1.26x, `a * 2.5` 1.36x.
 
+Whole programs without fast mode, over made-up tables in the shape of well-known ones, on an AMD Ryzen 9 5900X with 12 cores: the median of 3 rounds, and one run in a new process.
+
+| Program | Rows | pandas | turbopan | Gain | First run |
+|---|---|---|---|---|---|
+| ratings: merges, pivot table, top lists | 1,000,209 | 601 ms | 31 ms | 19.1x | 12.9x |
+| names by year: ranks, shares, pivot table | 2,211,630 | 1513 ms | 95 ms | 16.0x | 11.4x |
+| passengers: text, bins, crosstab, dummies | 200,000 | 288 ms | 35 ms | 8.3x | 6.3x |
+| orders: duplicates, masks, named groups | 541,909 | 231 ms | 39 ms | 5.9x | 4.8x |
+| passengers | 891 | 15.8 ms | 2.7 ms | 5.8x | 3.3x |
+| flights: CSV, dates, groups | 336,776 | 258 ms | 46 ms | 5.6x | 4.6x |
+| prices: windows, resampling, correlation | 2,520 | 4.5 ms | 1.4 ms | 3.3x | 1.8x |
+
+Small tables take shorter ways through the steps of pandas; the objects, names, types and errors are the same.
+
 ## Limits
 
 - Packed copies take up to 5 more bytes per value of the columns that fast mode reads again, and up to 8 per key of the columns that a merge reads from its right side; `TURBOPAN_PACKS=0` turns them off, `TURBOPAN_BITS=0` keeps whole bytes.
