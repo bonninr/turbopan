@@ -35,7 +35,15 @@ import pandas as pd
 from pandas._libs.lib import no_default
 
 from ._core import kernels
-from . import fast_frames, fast_numbers, memory, packs
+from . import fast_frames, fast_numbers, labels, memory, packs
+from .arrays import MIN_ELEMENTS, NAT
+from .arrays import box_like as _box_like
+from .arrays import factorize_objects as _factorize_objects
+from .arrays import hashable as _hashable
+from .arrays import is_nan as _is_nan
+from .arrays import is_plain as _is_plain
+from .arrays import key_array as _key_array
+from .arrays import objects as _objects
 from .fast_numbers import beside, filter_rows, gather, pick_rows, take_index, whole_pieces
 from .fast_strings import FastStringArray
 
@@ -45,9 +53,6 @@ __all__ = ["install", "uninstall", "installed", "stats", "reset_stats", "MIN_ELE
 
 #: Pandas releases whose internals this module was written against.
 SUPPORTED = ("3.1.",)
-
-#: Calls touching fewer elements than this go to pandas.
-MIN_ELEMENTS = 50_000
 
 _undo: list = []
 _undo_fast: list = []  # what install(fast=True) patches on top
@@ -181,9 +186,9 @@ def _set_fast(fast) -> None:
 def _patch(to) -> None:
     from pandas._libs import algos, lib
     from pandas._libs.internals import Block as BlockBase
-    from pandas._libs.tslibs import fields
+    from pandas._libs.tslibs import fields, vectorized
     from pandas._libs.window import aggregations
-    from pandas.core import algorithms, nanops, sorting
+    from pandas.core import algorithms, indexing, nanops, sorting
     from pandas.core.array_algos import take, transforms
     from pandas.core.arrays.datetimelike import DatetimeLikeArrayMixin, TimelikeOps
     from pandas.core.arrays.string_ import BaseStringArray
@@ -192,6 +197,7 @@ def _patch(to) -> None:
     from pandas.core.generic import NDFrame
     from pandas.core.groupby import generic, grouper, ops
     from pandas.core.groupby.groupby import GroupBy
+    from pandas.core.groupby.indexing import GroupByIndexingMixin
     from pandas.core.indexers.objects import FixedWindowIndexer
     from pandas.core.indexes import accessors
     from pandas.core.internals import blocks, managers
@@ -243,6 +249,8 @@ def _patch(to) -> None:
     to.function("read_csv_small", readers, "_can_parallelize_csv", _csv_small)
     to.function("isin", algorithms, "isin", _isin, first)
     to.function("isna", missing, "_isna_array", _isna_array, first)
+    to.function("duplicated", algorithms, "duplicated", labels.duplicated, first)
+    to.method("duplicated", pd.DataFrame, "duplicated", labels.frame_duplicated, first)
     to.function("rank", algorithms, "rank", _rank, first)
     to.method("rank", NDFrame, "rank", _series_rank, first)
     to.function("median", nanops, "nanmedian", _nanmedian, first)
@@ -255,6 +263,7 @@ def _patch(to) -> None:
     to.function("corr", algos, "nancorr", _nancorr, first)
     to.function("date_field", fields, "get_date_field", _date_field, first)
     to.method("date_column", accessors.Properties, "_delegate_property_get", _date_column, first)
+    to.function("to_period", vectorized, "dt64arr_to_periodarr", _to_period, first)
     to.function("range_indexer", lib, "is_range_indexer", _is_range_indexer, first)
     for how in ("sum", "mean", "var", "min", "max"):
         to.function(f"rolling_{how}", aggregations, f"roll_{how}", _roll(how), first)
@@ -273,11 +282,20 @@ def _patch(to) -> None:
     to.method("ufunc", NDFrame, "__array_ufunc__", _array_ufunc, first)
     to.method("groupby", ops.WrappedCythonOp, "_call_cython_op", _group_op, (1,))
     to.cached("dropped_na", ops.BaseGrouper, "has_dropped_na", _has_dropped_na, first)
+    to.function("group_index", sorting, "get_group_index", labels.group_index, first)
+    to.function("group_index", sorting, "compress_group_index", labels.compress_group_index, first)
+    to.function("group_sorter", sorting, "get_group_index_sorter", labels.group_sorter, first)
+    to.method("cumcount", GroupBy, "_cumcount_array", labels.cumcount, first)
+    to.method("group_ends", GroupByIndexingMixin, "_make_mask_from_positional_indexer", labels.group_ends, first)
+    to.method("group_nunique", generic.SeriesGroupBy, "nunique", labels.group_nunique, first)
     to.method("group_size", ops.BaseGrouper, "size", _group_size, first)
     to.method("group_count", GroupBy, "count", _group_count, first)
     to.method("filter", managers.SingleBlockManager, "get_rows_with_mask", _rows_with_mask, (1,))
     to.method("sort_series", pd.Series, "sort_values", _series_sort_values, first)
     to.method("filter_frame", pd.DataFrame, "_getitem_bool_array", _frame_rows_with_mask, first)
+    to.method("loc_mask", indexing._LocationIndexer, "_getbool_axis", _loc_mask, (1,))
+    to.method("copy", NDFrame, "copy", _copy, first)
+    to.method("dropna", pd.DataFrame, "dropna", _dropna, first)
 
 
 def _patch_fast(to) -> None:
@@ -415,49 +433,6 @@ def _watch_writes(to, managers, Block):
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-def _is_plain(x) -> bool:
-    return type(x) is np.ndarray and x.dtype.isnative
-
-
-def _key_array(x):
-    """x as a contiguous 1-D array of 8-byte keys, or None."""
-    if isinstance(x, (pd.Series, pd.Index)):
-        x = x._values
-    if isinstance(x, (pd.arrays.DatetimeArray, pd.arrays.TimedeltaArray)):
-        x = x._ndarray
-    if not _is_plain(x) or x.ndim != 1:
-        return None
-    kind, size = x.dtype.kind, x.dtype.itemsize
-    if size == 8 and kind in "fiMm":
-        return np.ascontiguousarray(x)
-    if size < 8 and kind in "iu":
-        return np.ascontiguousarray(x, dtype=np.int64)
-    if size < 8 and kind == "f":
-        return np.ascontiguousarray(x, dtype=np.float64)
-    return None
-
-
-def _objects(x, minimum=None):
-    """x as a contiguous 1-D object array (str or missing is up to the kernel), or None."""
-    if isinstance(x, (pd.Series, pd.Index)):
-        x = x._values
-    if type(x) is pd.arrays.StringArray:
-        x = x._ndarray
-    if type(x) is not np.ndarray or x.dtype != object or x.ndim != 1:
-        return None
-    if x.size < (MIN_ELEMENTS if minimum is None else minimum):
-        return None
-    return np.ascontiguousarray(x)
-
-
-def _box_like(original, objects):
-    """Object array of str as the array type of `original`."""
-    return original._from_backing_data(objects) if type(original) is pd.arrays.StringArray else objects
-
-
-_NAT = np.iinfo(np.int64).min
-
-
 def _sort_key(x):
     """x as an 8-byte key array with the order of x; strings become their rank."""
     objects = _objects(x)
@@ -467,7 +442,7 @@ def _sort_key(x):
     if found is None:
         return None
     codes = found[0]
-    codes[codes < 0] = _NAT
+    codes[codes < 0] = NAT
     return codes.view("m8[ns]")
 
 
@@ -549,25 +524,6 @@ def _lexsort_indexer(keys, orders=None, na_position="last", key=None, codes_give
 # ---------------------------------------------------------------------------
 # Hashing
 # ---------------------------------------------------------------------------
-def _hashable(values, kinds="fi") -> bool:
-    return (
-        _is_plain(values)
-        and values.ndim == 1
-        and values.size >= MIN_ELEMENTS
-        and values.dtype.itemsize == 8
-        and values.dtype.kind in kinds
-    )
-
-
-def _factorize_objects(objects, sort, use_na_sentinel=True):
-    """(codes, unique objects), or None."""
-    found = kernels.factorize_objects(objects, sort)
-    if found is None or (not use_na_sentinel and found[0].min() < 0):
-        return None
-    codes, first = found
-    return codes, kernels.take_objects(objects, first)[1]
-
-
 def _insert_missing(values, codes, uniques):
     """uniques plus the missing value, at its place by first appearance."""
     at = int(np.argmax(codes < 0))
@@ -604,14 +560,22 @@ def _note_codes(values, found):
 
 
 def _factorize_group_keys(grouping_vector, sort):
-    """Group keys that already are the group numbers 0..g-1 serve as the codes:
-    a read-only view, kept alive with the grouping like the keys themselves."""
+    """Keys that never fall are numbered run by run. Keys that already are the
+    group numbers 0..g-1 serve as the codes: a read-only view, kept alive with
+    the grouping like the keys themselves."""
     values = grouping_vector
-    if not sort or not _is_plain(values) or values.dtype != np.int64 or values.ndim != 1:
+    if not _is_plain(values) or values.ndim != 1 or values.size < MIN_ELEMENTS or values.dtype.kind not in "iufmM":
         return NotImplemented
-    if values.size < MIN_ELEMENTS or not values.flags.c_contiguous:
-        return NotImplemented
-    groups = kernels.dense_labels(values)
+    aliased = sort and values.dtype == np.int64 and values.flags.c_contiguous
+    groups = kernels.dense_labels(values) if aliased and values[0] == 0 else -1
+    if groups < 0 and values[0] <= values[len(values) // 2] <= values[-1]:
+        keys = _key_array(values)
+        found = None if keys is None else kernels.number_runs(keys)
+        if found is not None:
+            _complete_codes[id(found[0])] = found[0]
+            return found[0], values[found[1]]
+    if groups < 0 and aliased and values[0] > 0:
+        groups = kernels.dense_labels(values)
     if groups < 0:
         return NotImplemented
     codes = values.view()
@@ -630,6 +594,9 @@ def _factorize_array(values, use_na_sentinel=True, size_hint=None, na_value=None
     if mask is not None or not _hashable(values, "fiMm"):
         return NotImplemented
     kind = values.dtype.kind
+    if kind == "i" and na_value is not None and use_na_sentinel and na_value == NAT:  # periods
+        codes, uniques = kernels.factorize(np.ascontiguousarray(values).view("m8[ns]"), False)
+        return codes, uniques.view(np.int64)
     if kind != "i" and not use_na_sentinel:
         return NotImplemented
     if kind in "fi" and na_value is not None:
@@ -966,10 +933,6 @@ def _merge_add_keys(self, result, left_indexer, right_indexer):
 # ---------------------------------------------------------------------------
 # Take and filter
 # ---------------------------------------------------------------------------
-def _is_nan(x) -> bool:
-    return isinstance(x, float) and x != x
-
-
 def _fill_for(dtype, fill_value):
     """fill_value as a 0-d array of dtype if it is representable, else None."""
     if dtype.kind == "f":
@@ -1153,6 +1116,11 @@ def _frame_rows_with_mask(self, key):
         return NotImplemented
     if key.size < MIN_ELEMENTS or key.all():
         return NotImplemented
+    return _rows_kept(self, key)
+
+
+def _rows_kept(self, key):
+    """The rows of a frame for which a mask holds, but not for all of them."""
     key = np.ascontiguousarray(key)
     rows = kernels.nonzero(key)
     if type(self) is not pd.DataFrame:
@@ -1166,6 +1134,78 @@ def _frame_rows_with_mask(self, key):
     axes = [self._mgr.axes[0], take_index(self._mgr.axes[1], rows)]
     result = self._constructor_from_mgr(type(self._mgr)(tuple(blocks), axes, verify_integrity=False), axes=axes)
     return result.__finalize__(self, method="take")
+
+
+def _loc_mask(self, key, axis):
+    """frame.loc[mask]: the filter above in the place of row numbers."""
+    frame = self.obj
+    if axis != 0 or type(frame) is not pd.DataFrame or _FAST:
+        return NotImplemented
+    if isinstance(key, pd.Series):
+        if key.index is not frame.index and not key.index.equals(frame.index):
+            return NotImplemented
+        key = key._values
+    if not _is_plain(key) or key.dtype != bool or key.shape != (len(frame),) or key.size < MIN_ELEMENTS or key.all():
+        return NotImplemented
+    return _rows_kept(frame, key)
+
+
+def _missing(values):
+    """Which items of a column or of the values of a block are missing, or None."""
+    if _is_plain(values):
+        if values.dtype.kind in "iub":
+            return np.zeros(values.shape, dtype=bool)
+        found = _isna_array(values)
+        if found is not NotImplemented:
+            return found
+    texts = _objects(values)
+    found = None if texts is None else kernels.str_isna(texts)
+    return pd.isna(values) if found is None else found
+
+
+def _dropna(
+    self, *, axis=0, how=no_default, thresh=no_default, subset=None, inplace=no_default, ignore_index=False
+):
+    """DataFrame.dropna of rows, looking only at the columns that can hold a
+    missing value and without a frame of masks."""
+    if type(self) is not pd.DataFrame or (axis != 0 and axis != "index") or how not in (no_default, "any", "all"):
+        return NotImplemented
+    if thresh is not no_default or inplace is not no_default or ignore_index is not False or _FAST:
+        return NotImplemented
+    manager, columns = self._mgr, self.columns
+    if subset is None:
+        found = [_missing(block.values) for block in manager.blocks if how == "all" or block._can_hold_na]
+        if not manager.blocks:
+            return NotImplemented
+    else:
+        names = [subset] if type(subset) is str else subset
+        if type(names) is not list or not names or not columns.is_unique or isinstance(columns, pd.MultiIndex):
+            return NotImplemented
+        if not all(type(name) in (str, int) and name in columns for name in names):
+            return NotImplemented
+        found = [_missing(manager.iget_values(columns.get_loc(name))) for name in names]
+    combine = np.logical_and if how == "all" else np.logical_or
+    missing = np.zeros(len(self), dtype=bool) if not found else None
+    for mask in found:
+        mask = combine.reduce(mask, axis=0) if mask.ndim == 2 else mask
+        missing = mask if missing is None else combine(missing, mask, out=missing)
+    if not missing.any():
+        return self.copy(deep=False)
+    return _rows_kept(self, ~missing)
+
+
+def _copy(self, deep=True):
+    """A copy of what nothing but this call holds takes over its memory, as a
+    shallow copy: its last other user is gone when the call returns."""
+    if not kernels.was_temporary(self) or deep is not True or _FAST or type(self) not in (pd.DataFrame, pd.Series):
+        return NotImplemented
+    manager = self._mgr
+    for block in manager.blocks:
+        if block.refs.has_reference() or not kernels.only_in_blocks(block):
+            return NotImplemented
+    made = manager.copy(deep=False)
+    made._consolidate_inplace()
+    return self._constructor_from_mgr(made, axes=made.axes).__finalize__(self, method="copy")
 
 
 # ---------------------------------------------------------------------------
@@ -1241,6 +1281,10 @@ def _group_op(self, values, *, min_count, ngroups, comp_ids, mask, result_mask, 
         return NotImplemented
     if not _is_plain(values) or values.ndim != 2 or values.size < MIN_ELEMENTS or not ngroups:
         return NotImplemented
+    if values.dtype.kind in "mM" and how in ("min", "max", "first", "last") and min_count < 2:
+        found = _group_op_times(values, how, ngroups, comp_ids, kwargs)
+        if found is not None:
+            return found
     if values.dtype != np.float64 and values.dtype != np.int64:
         return NotImplemented
     if type(initial) is not int or initial != 0 or not _GROUP_KWARGS.issuperset(kwargs):
@@ -1261,6 +1305,18 @@ def _group_op(self, values, *, min_count, ngroups, comp_ids, mask, result_mask, 
     if result.dtype.kind == "i" and counts.min() < max(0 if how == "sum" else 1, min_count):
         return NotImplemented  # empty groups turn the result into float64
     return result
+
+
+def _group_op_times(values, how, ngroups, comp_ids, kwargs):
+    """The first, last, lowest or highest time of each group, as pandas does it
+    on int64; None where one is missing, whose place depends on the rest."""
+    if set(kwargs) - {"skipna"} or not kwargs.get("skipna", True) or comp_ids.dtype != np.int64:
+        return None
+    times = np.ascontiguousarray(values).view(np.int64)
+    result, counts = kernels.group_agg(how, np.ascontiguousarray(comp_ids), times, int(ngroups), -1, 1)
+    if counts.min() < 1 or (how != "min" and kernels.int_reduce(times, 1) == NAT) or result.min() == NAT:
+        return None
+    return result.view(values.dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -1955,6 +2011,17 @@ def _date_field(dtindex, field, reso=10):
     if code is None or ticks is None or len(dtindex) < MIN_ELEMENTS or dtindex.dtype != np.int64:
         return NotImplemented
     return kernels.date_field(np.ascontiguousarray(dtindex), code, ticks)
+
+
+_PERIODS = {1000: 0, 2000: 1, 3000: 2, 4000: 3, 6000: 4, 7000: 5, 8000: 6, 9000: 7, 10000: 8, 11000: 9, 12000: 10}
+
+
+def _to_period(dtarr, freq, tz, reso=10):
+    unit, ticks = _PERIODS.get(freq), _TICKS.get(int(reso))
+    if tz is not None or unit is None or ticks is None or len(dtarr) < MIN_ELEMENTS or dtarr.dtype != np.int64:
+        return NotImplemented
+    found = kernels.period_number(np.ascontiguousarray(dtarr), unit, ticks)
+    return NotImplemented if found is None else found
 
 
 def _date_column(self, name):

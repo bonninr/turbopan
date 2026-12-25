@@ -7,6 +7,7 @@
 #include "block_memory.h"
 #include "csv_kernels.h"
 #include "gate.h"
+#include "label_kernels.h"
 #include "memory_kernels.h"
 #include "numpy_kernels.h"
 #include "object_kernels.h"
@@ -24,6 +25,7 @@ PYBIND11_MODULE(_core, m) {
   turbopan_py::bind_scan_kernels(kernels);
   turbopan_py::bind_block_memory(kernels);
   turbopan_py::bind_gate(kernels);
+  turbopan_py::bind_label_kernels(kernels);
   turbopan_py::bind_array_kernels(kernels);
   turbopan_py::bind_object_kernels(kernels);
   turbopan_py::bind_stats_kernels(kernels);

@@ -183,6 +183,24 @@ inline py::array date_field(const Int64Array& values, int field, std::int64_t ti
   return buffer_to_numpy(std::move(out), py::dtype::of<std::int32_t>(), {n});
 }
 
+// None when the timestamps are coarser than the periods.
+inline py::object period_number(const Int64Array& values, int unit, std::int64_t ticks_per_second) {
+  if (values.ndim() != 1) throw py::value_error("period_number: expected a 1-D array");
+  if (unit < 0 || unit > static_cast<int>(algo::PeriodUnit::Nano) || ticks_per_second <= 0)
+    throw py::value_error("period_number: unknown unit");
+  const std::int64_t* v = values.data();
+  const std::int64_t n = values.size();
+  Buffer out = output_buffer(n, 8);
+  bool ok = false;
+  {
+    py::gil_scoped_release nogil;
+    ok = algo::period_number(static_cast<algo::PeriodUnit>(unit), v, n, ticks_per_second,
+                             static_cast<std::int64_t*>(out.data()));
+  }
+  if (!ok) return py::none();
+  return buffer_to_numpy(std::move(out), py::dtype::of<std::int64_t>(), {n});
+}
+
 inline void bind_stats_kernels(py::module_& m) {
   m.def("nanmedian", &reduce<algo::nanmedian>, py::arg("values"));
   m.def("nansumsq", &reduce<algo::nansumsq>, py::arg("values"));
@@ -201,6 +219,7 @@ inline void bind_stats_kernels(py::module_& m) {
   m.def("isin", &isin, py::arg("values"), py::arg("set"));
   m.def("comoments", &comoments, py::arg("columns"));
   m.def("date_field", &date_field, py::arg("values"), py::arg("field"), py::arg("ticks_per_second"));
+  m.def("period_number", &period_number, py::arg("values"), py::arg("unit"), py::arg("ticks_per_second"));
 }
 
 }  // namespace turbopan_py

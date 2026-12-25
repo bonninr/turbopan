@@ -1050,51 +1050,103 @@ bool leap(i64 y) { return y % 4 == 0 && (y % 100 != 0 || y % 400 == 0); }
 constexpr int kDaysBefore[] = {0, 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
 constexpr int kMonthDays[] = {0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
 
+// v / by, rounded down, and what is left. The product is off by one at most,
+// which `rest` tells; a division takes several times as long.
+inline i64 divide(i64 v, i64 by, double part, i64& rest) {
+  i64 q = static_cast<i64>(static_cast<double>(v) * part);
+  rest = v - q * by;
+  const i64 less = rest < 0 ? 1 : 0;
+  q -= less, rest += less ? by : 0;
+  const i64 more = rest >= by ? 1 : 0;
+  q += more, rest -= more ? by : 0;
+  return q;
+}
+
+// out[i] = f(days since 0000-03-01, ticks of the day), the days as uint32 or
+// int64; `missing` for NaT.
+template <class Out, class F>
+void each_date(const i64* values, i64 n, i64 per_day, Out missing, Out* out, F&& f) {
+  constexpr i64 kStep = 512, kNaT = std::numeric_limits<i64>::min();
+  run_chunks(chunk_count(n), n, [&](int, i64 lo, i64 hi) {
+    const double part = 1.0 / static_cast<double>(per_day);
+    std::uint32_t day[kStep];
+    i64 tick[kStep];
+    for (i64 at = lo; at < hi; at += kStep) {
+      const i64 m = std::min(kStep, hi - at);
+      const i64* v = values + at;
+      bool none = false;
+      u64 far = 0;
+      for (i64 i = 0; i < m; ++i) {
+        const bool nat = v[i] == kNaT;
+        none |= nat;
+        const i64 d = divide(nat ? 0 : v[i], per_day, part, tick[i]) + kEpoch;
+        far |= static_cast<u64>(d);
+        day[i] = static_cast<std::uint32_t>(d);
+      }
+      if (far >> 31) {
+        for (i64 i = 0; i < m; ++i) out[at + i] = static_cast<Out>(f(divide(v[i], per_day, part, tick[i]) + kEpoch, tick[i]));
+      } else {
+        for (i64 i = 0; i < m; ++i) out[at + i] = static_cast<Out>(f(day[i], tick[i]));
+      }
+      if (none)
+        for (i64 i = 0; i < m; ++i)
+          if (v[i] == kNaT) out[at + i] = missing;
+    }
+  });
+}
+
 }  // namespace
+
+bool period_number(PeriodUnit unit, const i64* values, i64 n, i64 ticks_per_second, i64* out) {
+  constexpr i64 kNaT = std::numeric_limits<i64>::min();
+  const i64 per_day = 86400 * ticks_per_second;
+  const auto dates = [&](auto&& f) { each_date<i64>(values, n, per_day, kNaT, out, f); };
+  const auto whole = [&](i64 per_second_part, i64 seconds) {  // of `seconds`, or 1/part of one
+    if (per_second_part > ticks_per_second) return false;
+    const i64 by = ticks_per_second / per_second_part * seconds;
+    const double part = 1.0 / static_cast<double>(by);
+    run_chunks(chunk_count(n), n, [&](int, i64 lo, i64 hi) {
+      i64 rest;
+      if (by == 1) std::copy(values + lo, values + hi, out + lo);
+      else
+        for (i64 i = lo; i < hi; ++i) out[i] = values[i] == kNaT ? kNaT : divide(values[i], by, part, rest);
+    });
+    return true;
+  };
+  switch (unit) {
+    case PeriodUnit::Year: dates([](auto d, i64) { return civil(d).year - 1970; }); return true;
+    case PeriodUnit::Quarter:
+      dates([](auto d, i64) {
+        const Civil c = civil(d);
+        return (c.year - 1970) * 4 + (c.month - 1) / 3;
+      });
+      return true;
+    case PeriodUnit::Month:
+      dates([](auto d, i64) {
+        const Civil c = civil(d);
+        return (c.year - 1970) * 12 + c.month - 1;
+      });
+      return true;
+    case PeriodUnit::Week:  // Monday to Sunday; 1970-01-01 lies in week 1
+      dates([](auto d, i64) {
+        const i64 day = static_cast<i64>(d) - kEpoch + 3;
+        return (day >= 0 ? day : day - 6) / 7 + 1;
+      });
+      return true;
+    case PeriodUnit::Day: return whole(1, 86400);
+    case PeriodUnit::Hour: return whole(1, 3600);
+    case PeriodUnit::Minute: return whole(1, 60);
+    case PeriodUnit::Second: return whole(1, 1);
+    case PeriodUnit::Milli: return whole(1000, 1);
+    case PeriodUnit::Micro: return whole(1000000, 1);
+    case PeriodUnit::Nano: return whole(1000000000, 1);
+  }
+  return false;
+}
 
 void date_field(DateField field, const i64* values, i64 n, i64 ticks_per_second, std::int32_t* out) {
   const i64 per_day = 86400 * ticks_per_second;
-  // v / by, rounded down. The product is off by one at most, which `rest`
-  // tells; a division takes several times as long.
-  const auto divide = [](i64 v, i64 by, double part, i64& rest) {
-    i64 q = static_cast<i64>(static_cast<double>(v) * part);
-    rest = v - q * by;
-    const i64 less = rest < 0 ? 1 : 0;
-    q -= less, rest += less ? by : 0;
-    const i64 more = rest >= by ? 1 : 0;
-    q += more, rest -= more ? by : 0;
-    return q;
-  };
-  // f(days since 0000-03-01, ticks of the day): the days as uint32 or int64.
-  const auto fill = [&](auto&& f) {
-    constexpr i64 kStep = 512, kNaT = std::numeric_limits<i64>::min();
-    run_chunks(chunk_count(n), n, [&](int, i64 lo, i64 hi) {
-      const double part = 1.0 / static_cast<double>(per_day);
-      std::uint32_t day[kStep];
-      i64 tick[kStep];
-      for (i64 at = lo; at < hi; at += kStep) {
-        const i64 m = std::min(kStep, hi - at);
-        const i64* v = values + at;
-        bool missing = false;
-        u64 far = 0;
-        for (i64 i = 0; i < m; ++i) {
-          const bool none = v[i] == kNaT;
-          missing |= none;
-          const i64 d = divide(none ? 0 : v[i], per_day, part, tick[i]) + kEpoch;
-          far |= static_cast<u64>(d);
-          day[i] = static_cast<std::uint32_t>(d);
-        }
-        if (far >> 31) {
-          for (i64 i = 0; i < m; ++i) out[at + i] = static_cast<std::int32_t>(f(divide(v[i], per_day, part, tick[i]) + kEpoch, tick[i]));
-        } else {
-          for (i64 i = 0; i < m; ++i) out[at + i] = static_cast<std::int32_t>(f(day[i], tick[i]));
-        }
-        if (missing)
-          for (i64 i = 0; i < m; ++i)
-            if (v[i] == kNaT) out[at + i] = -1;
-      }
-    });
-  };
+  const auto fill = [&](auto&& f) { each_date<std::int32_t>(values, n, per_day, -1, out, f); };
   // Hours, minutes and seconds: whole `unit`s of a day, wrapped at 60 if asked.
   const auto clock = [&](i64 unit, bool wrap) {
     fill([=, part = 1.0 / static_cast<double>(unit)](auto, i64 t) {

@@ -12,6 +12,7 @@ JOBS += [("fast_numbers_test.py", {}, str(i), "2") for i in range(2)]
 JOBS += [("fast_numbers_test.py", {"TURBOPAN_BITS": "1"}, str(i), "2") for i in range(2)]
 JOBS += [("packs_test.py", env) for env in ({}, {"TURBOPAN_PACKS": "0"}, {"TURBOPAN_BITS": "1"})]
 JOBS += [("pandas_parity_test.py", env, f"{i}/4") for env in ({}, {"TURBOPAN_CLUSTER_ROWS": "1"}) for i in range(4)]
+JOBS += [("rows_parity_test.py", env) for env in ({}, {"TURBOPAN_CLUSTER_ROWS": "1"}, {"TURBOPAN_THREADS": "2"})]
 
 
 def run(job):

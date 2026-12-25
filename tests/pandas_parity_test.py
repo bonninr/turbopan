@@ -1,23 +1,14 @@
-"""Runs the same pandas expressions with and without acceleration.
-
-Results must match exactly (values, dtypes, index, names); only operations
-that add floats are compared to a relative tolerance of 1e-9. Each case also
-names the kernels it must reach, so a silent fallback fails the test.
-
-An argument "i/n" runs shard i of n (every n-th case, from case i).
-"""
+"""pandas calls on large frames, each with and without acceleration (parity.py)."""
 import io
 import os
 import sys
 import tempfile
-import traceback
 import warnings
 
 import numpy as np
 import pandas as pd
-import pandas.testing as tm
 
-import turbopan.pandas as tp
+from parity import APPROX, case, main
 
 N = 200_000
 rng = np.random.default_rng(7)
@@ -95,14 +86,6 @@ s_dup = pd.DataFrame({"few": [*accents, *accents[:5], np.nan], "n": range(len(ac
 
 idx = rng.integers(0, N, N)
 mask = rng.random(N) < 0.3
-
-EXACT, APPROX = True, False
-cases = []
-
-
-def case(name, fn, *kernels, exact=EXACT):
-    cases.append((name, fn, kernels, exact))
-
 
 def tie_order(result, col=None):
     """An unstable sort's result with each run of equal keys put in index order.
@@ -961,87 +944,5 @@ case("categorical groupby", lambda: df.groupby(df["s"].astype("category"), obser
 case("concat + sort", lambda: pd.concat([df, df]).sort_values("f", kind="stable"), "sort")
 
 
-def check(expected, actual, exact):
-    kw = {"check_exact": True} if exact else {"check_exact": False, "rtol": 1e-9, "atol": 1e-9}
-    if isinstance(expected, pd.DataFrame):
-        tm.assert_frame_equal(actual, expected, **kw)
-    elif isinstance(expected, pd.Series):
-        tm.assert_series_equal(actual, expected, **kw)
-    elif isinstance(expected, pd.Index):
-        tm.assert_index_equal(actual, expected)
-    elif isinstance(expected, tuple):
-        assert len(expected) == len(actual)
-        for e, a in zip(expected, actual):
-            check(e, a, exact)
-    elif isinstance(expected, np.ndarray):
-        assert expected.dtype == actual.dtype, (expected.dtype, actual.dtype)
-        if expected.dtype == object:
-            assert expected.shape == actual.shape
-            for e, a in zip(expected.ravel().tolist(), actual.ravel().tolist()):
-                assert type(e) is type(a) and (e is a or e == a or (e != e and a != a)), (e, a)
-        else:
-            np.testing.assert_array_equal(actual, expected, strict=True)
-    elif hasattr(expected, "dtype") and hasattr(expected, "__len__"):
-        tm.assert_extension_array_equal(actual, expected)
-    else:
-        assert type(expected) is type(actual), (type(expected), type(actual))
-        if expected is None or expected is pd.NaT:
-            assert actual is expected
-        elif expected != expected:
-            assert actual != actual, (expected, actual)
-        elif isinstance(expected, pd.Timedelta):
-            assert expected.unit == actual.unit and np.isclose(expected.value, actual.value, rtol=1e-9)
-        elif exact:
-            assert expected == actual, (expected, actual)
-        else:
-            assert np.isclose(expected, actual, rtol=1e-9, atol=1e-9), (expected, actual)
-
-
-def run(fn):
-    try:
-        return fn(), None
-    except Exception as err:
-        return None, err
-
-
-def main():
-    sys.stdout.reconfigure(errors="backslashreplace")
-    shard, shards = map(int, sys.argv[1].split("/")) if len(sys.argv) > 1 else (0, 1)
-    assert 0 <= shard < shards, sys.argv
-    selected = cases[shard::shards]
-    failures = 0
-    snapshot = df.copy(deep=True)
-    for name, fn, native, exact in selected:
-        tp.uninstall()
-        expected, expected_error = run(fn)
-        assert tp.install(strict=True)
-        tp.reset_stats()
-        actual, actual_error = run(fn)
-        used = {k for k, v in tp.stats().items() if v["native"]}
-        try:
-            assert type(expected_error) is type(actual_error), (expected_error, actual_error)
-            if expected_error is None:
-                check(expected, actual, exact)
-            missing = set(native) - used
-            assert not missing, f"not accelerated: {sorted(missing)}, used {sorted(used)}"
-        except Exception:
-            failures += 1
-            print(f"FAIL {name}\n" + "".join(traceback.format_exc(limit=-1).splitlines(True)[-14:]))
-    tp.uninstall()
-    tm.assert_frame_equal(df, snapshot)  # no kernel wrote to its inputs
-
-    # uninstall leaves no wrapper behind
-    from pandas.core import sorting
-    from pandas.core.groupby import ops
-
-    assert not tp.installed()
-    assert sorting.nargsort.__code__.co_filename.endswith("sorting.py")
-    assert pd.core.frame.nargsort is sorting.nargsort
-    assert ops.WrappedCythonOp._call_cython_op.__code__.co_filename.endswith("ops.py")
-
-    print(f"shard {shard}/{shards}: {len(selected) - failures}/{len(selected)} cases match, {len(cases)} in all shards")
-    return 1 if failures else 0
-
-
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(df))

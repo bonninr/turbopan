@@ -224,6 +224,9 @@ struct KeyI64 {
 struct KeyDateTime : KeyI64 {
   static bool missing(T v) { return v == std::numeric_limits<i64>::min(); }
 };
+struct KeyCode : KeyI64 {
+  static bool missing(T v) { return v < 0; }
+};
 struct KeyF64 {
   using T = double;
   static constexpr bool kInteger = false;

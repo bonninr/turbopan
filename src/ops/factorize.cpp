@@ -273,6 +273,7 @@ i64 value_counts(KeyKind kind, const void* values, i64 n, CountOrder order, Buff
 }
 
 i64 factorize(KeyKind kind, const void* values, i64 n, bool sort, i64* codes, Buffer& uniques) {
+  if (kind == KeyKind::Code) return factorize_impl<KeyCode>(static_cast<const i64*>(values), n, sort, codes, uniques);
   return with_key(kind, [&](auto k) {
     using K = decltype(k);
     return factorize_impl<K>(static_cast<const typename K::T*>(values), n, sort, codes, uniques);

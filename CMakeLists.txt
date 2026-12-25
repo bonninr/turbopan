@@ -26,7 +26,7 @@ find_package(Threads REQUIRED)
 add_library(turbopan STATIC
   src/core/buffer.cpp src/core/parallel.cpp
   src/io/csv_scan.cpp
-  src/ops/aggregate.cpp src/ops/algo.cpp src/ops/factorize.cpp src/ops/join.cpp src/ops/packed.cpp
+  src/ops/aggregate.cpp src/ops/algo.cpp src/ops/factorize.cpp src/ops/join.cpp src/ops/labels.cpp src/ops/packed.cpp
   src/ops/rank.cpp src/ops/rows.cpp src/ops/scan.cpp src/ops/sort.cpp src/ops/stats.cpp src/ops/strings.cpp src/ops/take.cpp
   src/simd/basic.cpp src/simd/pick.cpp)
 target_include_directories(turbopan PUBLIC include PRIVATE src)
@@ -61,7 +61,7 @@ install(TARGETS _core DESTINATION turbopan)
 
 if(TURBOPAN_TESTS)
   enable_testing()
-  foreach(name simd algo scan strings csv_scan)
+  foreach(name simd algo labels scan strings csv_scan)
     add_executable(${name}_test tests/${name}_test.cpp)
     target_include_directories(${name}_test PRIVATE src)
     target_link_libraries(${name}_test PRIVATE turbopan)

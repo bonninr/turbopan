@@ -20,6 +20,7 @@ enum class KeyKind {
   I64,       // no missing values
   F64,       // NaN is missing; -0.0 == 0.0
   DateTime,  // int64 with INT64_MIN (NaT) as missing
+  Code,      // int64 with every negative number as missing: for factorize and labels.h only
 };
 
 // Stable argsort; missing values keep their order and go last or first.
@@ -186,6 +187,12 @@ enum class DateField { Year, Month, Day, Hour, Minute, Second, DayOfWeek, DayOfY
 // 1970; -1 for INT64_MIN (NaT).
 void date_field(DateField field, const std::int64_t* values, std::int64_t n, std::int64_t ticks_per_second,
                 std::int32_t* out);
+
+enum class PeriodUnit { Year, Quarter, Month, Week, Day, Hour, Minute, Second, Milli, Micro, Nano };
+// The numbers of the calendar periods that hold such timestamps, counted from
+// 1970; NaT stays. False when the timestamps are coarser than the periods.
+bool period_number(PeriodUnit unit, const std::int64_t* values, std::int64_t n, std::int64_t ticks_per_second,
+                   std::int64_t* out);
 
 // out = a <op> b for Float64 or Int64; either side may be a broadcast scalar.
 // Comparison output is one byte per element. `out` is 64-byte aligned. Returns false when the active

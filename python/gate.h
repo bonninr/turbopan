@@ -101,9 +101,25 @@ inline bool gate_is_small(const Gate* gate, PyObject* const* args, Py_ssize_t co
   return true;
 }
 
+// The first argument of the latest call that went to a native, if nothing but
+// that call holds it: what it owns may move on to the result.
+inline PyObject*& gate_temporary() {
+  static PyObject* object = nullptr;
+  return object;
+}
+
+inline bool held_by_call_only(PyObject* x) {
+#if PY_VERSION_HEX >= 0x030E0000
+  return PyUnstable_Object_IsUniqueReferencedTemporary(x) != 0;
+#else
+  return Py_REFCNT(x) == 1;
+#endif
+}
+
 extern "C" inline PyObject* gate_call(PyObject* self, PyObject* const* args, std::size_t count, PyObject* words) {
   Gate* gate = reinterpret_cast<Gate*>(self);
   if (gate->least <= 0 || !gate_is_small(gate, args, PyVectorcall_NARGS(count), words)) {
+    gate_temporary() = PyVectorcall_NARGS(count) && held_by_call_only(args[0]) ? args[0] : nullptr;
     PyObject* result = PyObject_Vectorcall(gate->native, args, count, words);
     if (result != Py_NotImplemented) {
       if (result) ++gate->taken;
@@ -223,6 +239,7 @@ inline void set_gate_routes(const std::vector<std::pair<py::type, py::str>>& rou
 inline void bind_gate(py::module_& m) {
   m.def("gate", &make_gate, py::arg("native"), py::arg("original"), py::arg("places"), py::arg("word"), py::arg("least"));
   m.def("gate_routes", &set_gate_routes, py::arg("routes"));
+  m.def("was_temporary", [](const py::handle& x) { return std::exchange(gate_temporary(), nullptr) == x.ptr(); }, py::arg("x"));
   m.def("gate_size", [](const py::object& x) { return gate_size(x.ptr()); }, py::arg("x"));
 }
 

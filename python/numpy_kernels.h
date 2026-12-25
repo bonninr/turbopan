@@ -117,8 +117,10 @@ inline py::tuple argsort_values(const py::array& values, bool ascending, bool na
                         buffer_to_numpy(std::move(sorted), values.dtype(), {n}));
 }
 
-inline py::tuple factorize(const py::array& values, bool sort) {
-  const auto kind = key_kind(values, "factorize");
+// With `codes`, int64 values below 0 are missing.
+inline py::tuple factorize(const py::array& values, bool sort, bool codes_only) {
+  auto kind = key_kind(values, "factorize");
+  if (codes_only && kind == algo::KeyKind::I64) kind = algo::KeyKind::Code;
   const std::int64_t n = values.size();
   Buffer codes = output_buffer(n, 8), uniques;
   std::int64_t groups = 0;
@@ -442,7 +444,7 @@ inline void bind_numpy_kernels(py::module_& m) {
   m.def("argsort_keys", &argsort_keys, py::arg("keys"), py::arg("ascending"), py::arg("na_last"));
   m.def("value_counts", &value_counts, py::arg("values"), py::arg("order"));
   m.def("argsort_values", &argsort_values, py::arg("values"), py::arg("ascending") = true, py::arg("na_last") = true);
-  m.def("factorize", &factorize, py::arg("values"), py::arg("sort") = false);
+  m.def("factorize", &factorize, py::arg("values"), py::arg("sort") = false, py::arg("codes") = false);
   m.def("dense_labels", &dense_labels, py::arg("values"), py::arg("other") = py::none());
   m.def("take_either", &take_either, py::arg("left"), py::arg("left_rows"), py::arg("right"), py::arg("right_rows"));
   m.def("group_agg", &group_agg, py::arg("how"), py::arg("labels"), py::arg("values"), py::arg("ngroups"),
