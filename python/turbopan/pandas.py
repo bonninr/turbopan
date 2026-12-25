@@ -50,9 +50,11 @@ SUPPORTED = ("3.1.",)
 MIN_ELEMENTS = 50_000
 
 _undo: list = []
+_undo_fast: list = []  # what install(fast=True) patches on top
 _FAST = False  # install(fast=True): text columns from read_csv stay flat
-_stats: dict[str, list[int]] = {}
+_gates: list = []  # (name, gate) of every patched function
 _original: dict = {}  # patched name -> the pandas function
+_plain_gates = 0  # how many of them are there without fast=True
 
 
 def installed() -> bool:
@@ -60,33 +62,35 @@ def installed() -> bool:
 
 
 def stats() -> dict[str, dict[str, int]]:
-    return {k: {"native": v[0], "pandas": v[1]} for k, v in _stats.items()}
+    found: dict[str, dict[str, int]] = {}
+    for name, gate in _gates:
+        counts = found.setdefault(name, {"native": 0, "pandas": 0})
+        counts["native"] += gate.taken
+        counts["pandas"] += gate.left
+    return found
 
 
 def reset_stats() -> None:
-    for v in _stats.values():
-        v[0] = v[1] = 0
+    for _, gate in _gates:
+        gate.taken = gate.left = 0
 
 
 # ---------------------------------------------------------------------------
 # Patching
 # ---------------------------------------------------------------------------
-def _accelerate(name, native, original):
-    """Runs native, then original if native returned NotImplemented."""
-    counter = _stats.setdefault(name, [0, 0])
-    _original[name] = original
+def _accelerate(name, native, original, sized=(), least=None):
+    """Runs native, then original if native returned NotImplemented.
 
-    def wrapper(*args, **kwargs):
-        result = native(*args, **kwargs)
-        if result is NotImplemented:
-            counter[1] += 1
-            return original(*args, **kwargs)
-        counter[0] += 1
-        return result
-
+    `sized`: which arguments tell how large a call is, as places or as the name
+    of a keyword. Calls below `least` elements go straight to the original."""
+    places, word = ([], sized) if type(sized) is str else (list(sized), None)
+    gate = kernels.gate(native, original, places, word, MIN_ELEMENTS if least is None else least)
     for attr in ("__name__", "__qualname__", "__doc__", "__module__"):
-        setattr(wrapper, attr, getattr(original, attr, None))
-    return wrapper
+        setattr(gate, attr, getattr(original, attr, None))
+    gate.__wrapped__ = original
+    _original[name] = original
+    _gates.append((name, gate))
+    return gate
 
 
 def _rebind(old, new) -> None:
@@ -99,32 +103,34 @@ def _rebind(old, new) -> None:
                 setattr(module, attr, new)
 
 
-def _patch_function(name, module, attr, native) -> None:
-    original = getattr(module, attr)
-    wrapper = _accelerate(name, native, original)
-    _rebind(original, wrapper)
-    _undo.append(lambda: _rebind(wrapper, original))
+class _Patches:
+    """Puts functions in the place of pandas' own and notes how to undo it."""
 
+    def __init__(self, undo):
+        self.undo = undo
 
-def _patch_cached(name, cls, attr, native) -> None:
-    """Like _patch_method, for a pandas cache_readonly property."""
-    from pandas.util._decorators import cache_readonly
+    def function(self, name, module, attr, native, sized=(), least=None):
+        original = getattr(module, attr)
+        gate = _accelerate(name, native, original, sized, least)
+        _rebind(original, gate)
+        self.undo.append(lambda: _rebind(gate, original))
 
-    original = cls.__dict__[attr]
-    setattr(cls, attr, cache_readonly(_accelerate(name, native, original.fget)))
-    _undo.append(lambda: setattr(cls, attr, original))
+    def set(self, cls, attr, value):
+        original = cls.__dict__[attr]
+        setattr(cls, attr, value)
+        self.undo.append(lambda: setattr(cls, attr, original))
 
+    def method(self, name, cls, attr, native, sized=(), least=None):
+        self.set(cls, attr, _accelerate(name, native, cls.__dict__[attr], sized, least))
 
-def _patch_property(name, cls, attr, native) -> None:
-    original = cls.__dict__[attr]
-    setattr(cls, attr, property(_accelerate(name, native, original.fget)))
-    _undo.append(lambda: setattr(cls, attr, original))
+    def property(self, name, cls, attr, native, sized=(), least=None):
+        self.set(cls, attr, property(_accelerate(name, native, cls.__dict__[attr].fget, sized, least)))
 
+    def cached(self, name, cls, attr, native, sized=(), least=None):
+        """Like method, for a pandas cache_readonly property."""
+        from pandas.util._decorators import cache_readonly
 
-def _patch_method(name, cls, attr, native) -> None:
-    original = cls.__dict__[attr]
-    setattr(cls, attr, _accelerate(name, native, original))
-    _undo.append(lambda: setattr(cls, attr, original))
+        self.set(cls, attr, cache_readonly(_accelerate(name, native, cls.__dict__[attr].fget, sized, least)))
 
 
 def install(strict: bool = False, fast: bool = False) -> bool:
@@ -137,147 +143,176 @@ def install(strict: bool = False, fast: bool = False) -> bool:
     filter, take, sort or merge makes the columns of its result one by one, as
     they are used, and chains of float arithmetic run in one pass (fast_numbers).
     """
-    global _FAST
-    if _undo:
-        _FAST = fast
-        return True
-    if not pd.__version__.startswith(SUPPORTED):
-        if strict:
-            raise RuntimeError(f"unsupported pandas version {pd.__version__}")
-        return False
-    _FAST = fast
-
-    from pandas._libs import algos, lib
-    from pandas._libs.tslibs import fields
-    from pandas._libs.window import aggregations
-    from pandas.core import algorithms, nanops, sorting
-    from pandas.core.dtypes import astype, missing
-    from pandas.core.generic import NDFrame
-    from pandas.core.arrays.datetimelike import DatetimeLikeArrayMixin, TimelikeOps
-    from pandas.core.array_algos import take, transforms
-    from pandas.core.internals.blocks import Block
-    from pandas.core.arrays.string_ import BaseStringArray
-    from pandas.core.computation import expressions
-    from pandas.core.indexers.objects import FixedWindowIndexer
-    from pandas.core.window.rolling import BaseWindow
-    from pandas.core.groupby import grouper, ops
-    from pandas.core.groupby.groupby import GroupBy
-    from pandas.core.indexes.accessors import Properties
-    from pandas.core.internals import managers
-    from pandas.core.reshape import merge
-    from pandas.core.strings.object_array import ObjectStringArrayMixin
-    from pandas.core.strings.accessor import StringMethods
-    from pandas.io.parsers import readers
-
+    if not _undo:
+        if not pd.__version__.startswith(SUPPORTED):
+            if strict:
+                raise RuntimeError(f"unsupported pandas version {pd.__version__}")
+            return False
+        _gates.clear()
+        try:
+            _patch(_Patches(_undo))
+            _install_allocator()
+        except BaseException:
+            uninstall()
+            raise
     try:
-        _patch_function("sort", sorting, "nargsort", _nargsort)
-        _patch_function("sort_multi", sorting, "lexsort_indexer", _lexsort_indexer)
-        _patch_function("factorize", algorithms, "factorize", _factorize)
-        _patch_function("group_keys", grouper, "_factorize_monotonic", _factorize_group_keys)
-        _patch_function("factorize_array", algorithms, "factorize_array", _factorize_array)
-        _patch_function("unique", algorithms, "unique_with_mask", _unique_with_mask)
-        _patch_function("value_counts", algorithms, "value_counts_arraylike", _value_counts)
-        _patch_function("value_counts", algorithms, "value_counts_internal", _value_counts_sorted)
-        _patch_function("join", merge, "get_join_indexers_non_unique", _join_indexers)
-        _patch_function("join_fast", merge, "get_join_indexers", _fast_join_indexers)
-        _patch_function("take", take, "_take_nd_ndarray", _take_nd)
-        _patch_method("take", managers.BaseBlockManager, "take", _manager_take)
-        _patch_method("take", managers.BaseBlockManager, "reindex_indexer", _manager_reindex)
-        _patch_function("elementwise", expressions, "_evaluate", _evaluate)
-        _patch_function("where", expressions, "_where", _where)
-        _patch_function("shift", transforms, "shift", _shift)
-        _patch_method("shift_view", Block, "shift", _block_shift)
-        _patch_method("isna", DatetimeLikeArrayMixin, "isna", _datetimelike_isna)
-        _patch_property("isna", DatetimeLikeArrayMixin, "_hasna", _datetimelike_hasna)
-        _patch_method("fillna", Block, "fillna", _block_fillna)
-        _patch_method("block_where", Block, "where", _block_where)
-        _patch_method("series_where", NDFrame, "_where", _series_where)
-        _patch_function("sum", nanops, "nansum", _nansum)
-        _patch_function("mean", nanops, "nanmean", _nanmean)
-        _patch_function("min", nanops, "nanmin", _nanmin)
-        _patch_function("max", nanops, "nanmax", _nanmax)
-        _patch_function("join_keys", merge, "_factorize_keys", _factorize_keys)
-        _patch_method("merge_reindex", merge._MergeOperation, "_reindex_and_concat", _merge_reindex)
-        _patch_method("merge_keys", merge._MergeOperation, "_maybe_add_join_keys", _merge_add_keys)
-        _patch_function("read_csv", readers, "_read_csv_parallel", _read_csv)
-        _patch_function("read_csv_small", readers, "_can_parallelize_csv", _csv_small)
-        _patch_function("isin", algorithms, "isin", _isin)
-        _patch_function("isna", missing, "_isna_array", _isna_array)
-        _patch_function("rank", algorithms, "rank", _rank)
-        _patch_method("rank", NDFrame, "rank", _series_rank)
-        _patch_function("median", nanops, "nanmedian", _nanmedian)
-        _patch_function("accumulate", nanops, "na_accum_func", _na_accum_func)
-        _patch_function("diff", algorithms, "diff", _diff)
-        _patch_method("round_times", TimelikeOps, "_round", _round_times)
-        _patch_function("float_to_int", astype, "astype_float_to_int_nansafe", _float_to_int)
-        _patch_function("var", nanops, "nanvar", _nanvar)
-        _patch_function("std", nanops, "nanstd", _nanstd)
-        _patch_function("corr", algos, "nancorr", _nancorr)
-        _patch_function("date_field", fields, "get_date_field", _date_field)
-        _patch_method("date_column", Properties, "_delegate_property_get", _date_column)
-        _patch_function("range_indexer", lib, "is_range_indexer", _is_range_indexer)
-        for how in ("sum", "mean", "var", "min", "max"):
-            _patch_function(f"rolling_{how}", aggregations, f"roll_{how}", _roll(how))
-        _patch_method("rolling", BaseWindow, "_apply", _rolling_apply)
-        _patch_method("window_bounds", FixedWindowIndexer, "get_window_bounds", _window_bounds)
-        _patch_method("str_isna", pd.arrays.StringArray, "isna", _str_isna)
-        _patch_method("value_counts", pd.arrays.StringArray, "value_counts", _str_value_counts)
-        _patch_method("str_compare", pd.arrays.StringArray, "_cmp_method", _str_compare)
-        _patch_method("str_map", BaseStringArray, "_str_map", _str_map)
-        _patch_method("str_len", ObjectStringArrayMixin, "_str_len", _str_len)
-        _patch_method("str_len", StringMethods, "len", _accessor_len)
-        _patch_method("str_result", StringMethods, "_wrap_result", _accessor_result)
-        _patch_method("str_contains", ObjectStringArrayMixin, "_str_contains", _str_contains)
-        _patch_method("str_startswith", ObjectStringArrayMixin, "_str_startswith", _str_affix(1))
-        _patch_method("str_endswith", ObjectStringArrayMixin, "_str_endswith", _str_affix(2))
-        _patch_method("ufunc", NDFrame, "__array_ufunc__", _array_ufunc)
-        _patch_method("groupby", ops.WrappedCythonOp, "_call_cython_op", _group_op)
-        _patch_cached("dropped_na", ops.BaseGrouper, "has_dropped_na", _has_dropped_na)
-        _patch_method("group_size", ops.BaseGrouper, "size", _group_size)
-        _patch_method("group_count", GroupBy, "count", _group_count)
-        _patch_method("filter", managers.SingleBlockManager, "get_rows_with_mask", _rows_with_mask)
-        _patch_method("sort_series", pd.Series, "sort_values", _series_sort_values)
-        _patch_method("filter_frame", pd.DataFrame, "_getitem_bool_array", _frame_rows_with_mask)
-        _patch_method("lazy_arithmetic", pd.Series, "_arith_method", _series_arith)
-        _patch_method("lazy_compare", pd.Series, "_cmp_method", _series_compare)
-        _patch_method("lazy_logic", pd.Series, "_logical_method", _series_logic)
-        for name, cls, attr, native in (
-            ("lazy_reduce", pd.Series, "_reduce", fast_frames.series_reduce),
-            ("lazy_reduce", pd.DataFrame, "_reduce", fast_frames.frame_reduce),
-            ("lazy_access", pd.DataFrame, "__len__", fast_frames.frame_len),
-            ("lazy_access", pd.DataFrame, "_ixs", fast_frames.frame_column),
-            ("lazy_access", NDFrame, "head", fast_frames.frame_head),
-            ("lazy_access", NDFrame, "take", fast_frames.frame_take),
-            ("lazy_access", NDFrame, "copy", fast_frames.copy),
-            ("lazy_insert", pd.DataFrame, "_set_item", fast_frames.set_item),
-            ("lazy_sort", pd.DataFrame, "sort_values", fast_frames.sort_values),
-            ("lazy_groupby", pd.DataFrame, "groupby", fast_frames.frame_groupby),
-            ("lazy_logic", NDFrame, "__invert__", fast_frames.invert),
-        ):
-            _patch_method(name, cls, attr, _in_fast_mode(native))
-        columns = pd.DataFrame.__dict__["columns"]
-        pd.DataFrame.columns = fast_frames.Axis(columns)
-        _undo.append(lambda: setattr(pd.DataFrame, "columns", columns))
-        _patch_method("trust", pd.DataFrame, "sort_values", _trusted("trust", lambda frame, *_, **__: (frame,)))
-        _patch_function("trust_merge", merge, "merge", _trusted("trust_merge", _merge_sides))
-        _patch_function("lazy_merge", merge, "merge", _in_fast_mode(fast_frames.merge))
-        _watch_arrays(NDFrame)
-        _watch_writes(managers, Block)
-        joined = managers.BlockManager.__dict__["concat_horizontal"]
-        managers.BlockManager.concat_horizontal = _concat_horizontal(joined.__func__)
-        _undo.append(lambda: setattr(managers.BlockManager, "concat_horizontal", joined))
-        _install_allocator()
+        _set_fast(fast)
     except BaseException:
         uninstall()
         raise
     return True
 
 
-def _in_fast_mode(native):
-    def wrapper(*args, **kwargs):
-        return native(*args, **kwargs) if _FAST else NotImplemented
+def _set_fast(fast) -> None:
+    global _FAST, _plain_gates
+    if fast and not _undo_fast:
+        _plain_gates = len(_gates)
+        _patch_fast(_Patches(_undo_fast))
+    elif not fast and _undo_fast:
+        memory.finish_all()
+        while _undo_fast:
+            _undo_fast.pop()()
+        del _gates[_plain_gates:]
+    _FAST = bool(fast)
+    for _, gate in _gates:  # pending frames answer calls of every size
+        gate.least = -abs(gate.least) if fast else abs(gate.least)
 
-    return wrapper
+
+def _patch(to) -> None:
+    from pandas._libs import algos, lib
+    from pandas._libs.internals import Block as BlockBase
+    from pandas._libs.tslibs import fields
+    from pandas._libs.window import aggregations
+    from pandas.core import algorithms, nanops, sorting
+    from pandas.core.array_algos import take, transforms
+    from pandas.core.arrays.datetimelike import DatetimeLikeArrayMixin, TimelikeOps
+    from pandas.core.arrays.string_ import BaseStringArray
+    from pandas.core.computation import expressions
+    from pandas.core.dtypes import astype, missing
+    from pandas.core.generic import NDFrame
+    from pandas.core.groupby import generic, grouper, ops
+    from pandas.core.groupby.groupby import GroupBy
+    from pandas.core.indexers.objects import FixedWindowIndexer
+    from pandas.core.indexes import accessors
+    from pandas.core.internals import blocks, managers
+    from pandas.core.reshape import merge
+    from pandas.core.strings.accessor import StringMethods
+    from pandas.core.strings.object_array import ObjectStringArrayMixin
+    from pandas.core.window import rolling
+    from pandas.io.parsers import readers
+
+    kernels.gate_routes(
+        [(pd.Series, "_mgr"), (pd.DataFrame, "_mgr"), (managers.SingleBlockManager, "blocks"), (managers.BlockManager, "blocks")]
+        + [(cls, "values") for cls in vars(blocks).values() if isinstance(cls, type) and issubclass(cls, BlockBase)]
+        + [(getattr(pd.arrays, name), "_ndarray") for name in ("StringArray", "DatetimeArray", "TimedeltaArray", "PeriodArray")]
+        + [(cls, "_data") for cls in (pd.Index, pd.DatetimeIndex, pd.TimedeltaIndex)]
+        + [(cls, "_parent") for cls in vars(accessors).values() if isinstance(cls, type) and issubclass(cls, accessors.Properties)]
+        + [(StringMethods, "_orig"), (rolling.Rolling, "obj"), (ops.BaseGrouper, "ids"), (ops.BinGrouper, "ids")]
+        + [(generic.SeriesGroupBy, "obj"), (generic.DataFrameGroupBy, "obj")]
+    )
+    first = (0,)
+    to.function("sort", sorting, "nargsort", _nargsort, first)
+    to.function("sort_multi", sorting, "lexsort_indexer", _lexsort_indexer, first)
+    to.function("factorize", algorithms, "factorize", _factorize, first)
+    to.function("group_keys", grouper, "_factorize_monotonic", _factorize_group_keys, first)
+    to.function("factorize_array", algorithms, "factorize_array", _factorize_array, first)
+    to.function("unique", algorithms, "unique_with_mask", _unique_with_mask, first)
+    to.function("value_counts", algorithms, "value_counts_arraylike", _value_counts, first)
+    to.function("value_counts", algorithms, "value_counts_internal", _value_counts_sorted, first)
+    to.function("join", merge, "get_join_indexers_non_unique", _join_indexers, (0, 1))
+    to.function("take", take, "_take_nd_ndarray", _take_nd, (0, 1))
+    to.method("take", managers.BaseBlockManager, "take", _manager_take, (1,))
+    to.method("take", managers.BaseBlockManager, "reindex_indexer", _manager_reindex, (2,))
+    to.function("elementwise", expressions, "_evaluate", _evaluate, (2, 3))
+    to.function("where", expressions, "_where", _where, first)
+    to.function("shift", transforms, "shift", _shift, first)
+    to.method("shift_view", blocks.Block, "shift", _block_shift, first, 1 << 15)
+    to.method("isna", DatetimeLikeArrayMixin, "isna", _datetimelike_isna, first)
+    to.property("isna", DatetimeLikeArrayMixin, "_hasna", _datetimelike_hasna, first)
+    to.method("fillna", blocks.Block, "fillna", _block_fillna, first)
+    to.method("block_where", blocks.Block, "where", _block_where, first)
+    to.method("series_where", NDFrame, "_where", _series_where)
+    to.function("sum", nanops, "nansum", _nansum, first)
+    to.function("mean", nanops, "nanmean", _nanmean, first)
+    to.function("min", nanops, "nanmin", _nanmin, first)
+    to.function("max", nanops, "nanmax", _nanmax, first)
+    to.function("join_keys", merge, "_factorize_keys", _factorize_keys, (0, 1))
+    to.method("merge_reindex", merge._MergeOperation, "_reindex_and_concat", _merge_reindex, (2, 3))
+    to.method("merge_keys", merge._MergeOperation, "_maybe_add_join_keys", _merge_add_keys, (2, 3))
+    to.function("read_csv", readers, "_read_csv_parallel", _read_csv)
+    to.function("read_csv_small", readers, "_can_parallelize_csv", _csv_small)
+    to.function("isin", algorithms, "isin", _isin, first)
+    to.function("isna", missing, "_isna_array", _isna_array, first)
+    to.function("rank", algorithms, "rank", _rank, first)
+    to.method("rank", NDFrame, "rank", _series_rank, first)
+    to.function("median", nanops, "nanmedian", _nanmedian, first)
+    to.function("accumulate", nanops, "na_accum_func", _na_accum_func, first)
+    to.function("diff", algorithms, "diff", _diff, first)
+    to.method("round_times", TimelikeOps, "_round", _round_times, first)
+    to.function("float_to_int", astype, "astype_float_to_int_nansafe", _float_to_int, first)
+    to.function("var", nanops, "nanvar", _nanvar, first)
+    to.function("std", nanops, "nanstd", _nanstd, first)
+    to.function("corr", algos, "nancorr", _nancorr, first)
+    to.function("date_field", fields, "get_date_field", _date_field, first)
+    to.method("date_column", accessors.Properties, "_delegate_property_get", _date_column, first)
+    to.function("range_indexer", lib, "is_range_indexer", _is_range_indexer, first)
+    for how in ("sum", "mean", "var", "min", "max"):
+        to.function(f"rolling_{how}", aggregations, f"roll_{how}", _roll(how), first)
+    to.method("rolling", rolling.BaseWindow, "_apply", _rolling_apply, first)
+    to.method("window_bounds", FixedWindowIndexer, "get_window_bounds", _window_bounds, "num_values")
+    to.method("str_isna", pd.arrays.StringArray, "isna", _str_isna, first)
+    to.method("value_counts", pd.arrays.StringArray, "value_counts", _str_value_counts, first)
+    to.method("str_compare", pd.arrays.StringArray, "_cmp_method", _str_compare, first)
+    to.method("str_map", BaseStringArray, "_str_map", _str_map, first)
+    to.method("str_len", ObjectStringArrayMixin, "_str_len", _str_len, first)
+    to.method("str_len", StringMethods, "len", _accessor_len, first)
+    to.method("str_result", StringMethods, "_wrap_result", _accessor_result)
+    to.method("str_contains", ObjectStringArrayMixin, "_str_contains", _str_contains, first)
+    to.method("str_startswith", ObjectStringArrayMixin, "_str_startswith", _str_affix(1), first)
+    to.method("str_endswith", ObjectStringArrayMixin, "_str_endswith", _str_affix(2), first)
+    to.method("ufunc", NDFrame, "__array_ufunc__", _array_ufunc, first)
+    to.method("groupby", ops.WrappedCythonOp, "_call_cython_op", _group_op, (1,))
+    to.cached("dropped_na", ops.BaseGrouper, "has_dropped_na", _has_dropped_na, first)
+    to.method("group_size", ops.BaseGrouper, "size", _group_size, first)
+    to.method("group_count", GroupBy, "count", _group_count, first)
+    to.method("filter", managers.SingleBlockManager, "get_rows_with_mask", _rows_with_mask, (1,))
+    to.method("sort_series", pd.Series, "sort_values", _series_sort_values, first)
+    to.method("filter_frame", pd.DataFrame, "_getitem_bool_array", _frame_rows_with_mask, first)
+
+
+def _patch_fast(to) -> None:
+    """What only pending columns need: it costs every call a little."""
+    from pandas.core.generic import NDFrame
+    from pandas.core.internals import managers
+    from pandas.core.internals.blocks import Block
+    from pandas.core.reshape import merge
+
+    to.function("join_fast", merge, "get_join_indexers", _fast_join_indexers)
+    for name, cls, attr, native in (
+        ("lazy_arithmetic", pd.Series, "_arith_method", _series_arith),
+        ("lazy_compare", pd.Series, "_cmp_method", _series_compare),
+        ("lazy_logic", pd.Series, "_logical_method", _series_logic),
+        ("lazy_reduce", pd.Series, "_reduce", fast_frames.series_reduce),
+        ("lazy_reduce", pd.DataFrame, "_reduce", fast_frames.frame_reduce),
+        ("lazy_access", pd.DataFrame, "__len__", fast_frames.frame_len),
+        ("lazy_access", pd.DataFrame, "_ixs", fast_frames.frame_column),
+        ("lazy_access", NDFrame, "head", fast_frames.frame_head),
+        ("lazy_access", NDFrame, "take", fast_frames.frame_take),
+        ("lazy_access", NDFrame, "copy", fast_frames.copy),
+        ("lazy_insert", pd.DataFrame, "_set_item", fast_frames.set_item),
+        ("lazy_sort", pd.DataFrame, "sort_values", fast_frames.sort_values),
+        ("lazy_groupby", pd.DataFrame, "groupby", fast_frames.frame_groupby),
+        ("lazy_logic", NDFrame, "__invert__", fast_frames.invert),
+    ):
+        to.method(name, cls, attr, native)
+    to.set(pd.DataFrame, "columns", fast_frames.Axis(pd.DataFrame.__dict__["columns"]))
+    to.method("trust", pd.DataFrame, "sort_values", _trusted("trust", lambda frame, *_, **__: (frame,)))
+    to.function("trust_merge", merge, "merge", _trusted("trust_merge", _merge_sides))
+    to.function("lazy_merge", merge, "merge", fast_frames.merge)
+    _watch_arrays(to, NDFrame)
+    _watch_writes(to, managers, Block)
+    joined = managers.BlockManager.__dict__["concat_horizontal"]
+    to.set(managers.BlockManager, "concat_horizontal", _concat_horizontal(joined.__func__))
 
 
 def _install_allocator():
@@ -291,9 +326,8 @@ def _install_allocator():
 
 def uninstall() -> None:
     """Restores the original pandas functions."""
-    global _FAST
-    _FAST = False
     memory.finish_all()
+    _set_fast(False)
     while _undo:
         _undo.pop()()
 
@@ -305,8 +339,6 @@ def _trusted(name, frames):
     """Calls pandas, which holds arrays of the frames meanwhile."""
 
     def native(*args, **kwargs):
-        if not _FAST:
-            return NotImplemented
         managers = [x._mgr for x in frames(*args, **kwargs) if isinstance(x, (pd.DataFrame, pd.Series))]
         lazy = (fast_numbers.LazyBlockManager, fast_numbers.LazySingleManager)
         with memory.trusting([b for m in managers if type(m) not in lazy for b in m.blocks]):
@@ -319,7 +351,7 @@ def _merge_sides(left=None, right=None, *_, **__):
     return left, right
 
 
-def _watch_arrays(NDFrame):
+def _watch_arrays(to, NDFrame):
     """Tells memory.given about every array that pandas hands out."""
     from pandas.core.base import IndexOpsMixin
     from pandas.core.window.rolling import RollingAndExpandingMixin
@@ -336,8 +368,7 @@ def _watch_arrays(NDFrame):
 
         for name in ("__name__", "__qualname__", "__doc__", "__module__"):
             setattr(wrapper, name, getattr(function, name, None))
-        setattr(cls, attr, wrap(wrapper))
-        _undo.append(lambda: setattr(cls, attr, original))
+        to.set(cls, attr, wrap(wrapper))
 
     for cls, attr in ((pd.Series, "values"), (pd.Series, "array"), (pd.DataFrame, "values")):
         watch(cls, attr, lambda p: p.fget, property)
@@ -352,10 +383,10 @@ def _watch_arrays(NDFrame):
             memory.given(self.obj)
         return NotImplemented
 
-    _patch_method("window_function", RollingAndExpandingMixin, "apply", apply)
+    to.method("window_function", RollingAndExpandingMixin, "apply", apply)
 
 
-def _watch_writes(managers, Block):
+def _watch_writes(to, managers, Block):
     """Drops the packed copies of columns that pandas is about to change, so
     that it need not copy the columns for their sake."""
 
@@ -374,11 +405,11 @@ def _watch_writes(managers, Block):
             packs.forget(self)
         return NotImplemented
 
-    _patch_method("write", managers.BaseBlockManager, "_has_no_reference_block", of_block)
+    to.method("write", managers.BaseBlockManager, "_has_no_reference_block", of_block)
     if "_has_no_reference" in managers.SingleBlockManager.__dict__:
-        _patch_method("write", managers.SingleBlockManager, "_has_no_reference", of_single)
+        to.method("write", managers.SingleBlockManager, "_has_no_reference", of_single)
     for attr in ("_maybe_copy", "_get_refs_and_copy"):
-        _patch_method("write", Block, attr, of_inplace)
+        to.method("write", Block, attr, of_inplace)
 
 
 # ---------------------------------------------------------------------------
@@ -1311,7 +1342,7 @@ def _lazy_side(series, x, division):
 
 def _series_arith(self, other, op):
     """Arithmetic with a float64 result, put off until it is read."""
-    if not _FAST or type(self) is not pd.Series or not fast_numbers.is_long(self._mgr):
+    if type(self) is not pd.Series or not fast_numbers.is_long(self._mgr):
         return NotImplemented
     code, swapped = _OPS.get(op.__name__, (9, False))
     if code > 3 or self.dtype not in (np.float64, np.int64):
@@ -1330,7 +1361,7 @@ def _series_arith(self, other, op):
 
 
 def _series_compare(self, other, op):
-    if not _FAST or type(self) is not pd.Series or not fast_numbers.is_long(self._mgr):
+    if type(self) is not pd.Series or not fast_numbers.is_long(self._mgr):
         return NotImplemented
     code, swapped = _OPS.get(op.__name__, (0, True))
     if swapped or (type(other) is pd.Series and not fast_numbers.same_rows(self._mgr, other._mgr)):
@@ -1352,7 +1383,7 @@ def _series_compare(self, other, op):
 
 
 def _series_logic(self, other, op):
-    if not _FAST or type(self) is not pd.Series or type(other) is not pd.Series:
+    if type(self) is not pd.Series or type(other) is not pd.Series:
         return NotImplemented
     code = {"and_": 0, "or_": 1}.get(op.__name__)
     manager = None if code is None else fast_numbers.join_flags(code, self._mgr, other._mgr)
@@ -1503,7 +1534,7 @@ def _block_shift(self, periods, fill_value=None):
     pads every large block with NaN, so the exposed places already hold the
     fill. The view shares the block's references, so copy-on-write applies."""
     values = self.values
-    if type(values) is not np.ndarray or values.dtype != np.float64 or values.size < 4096:
+    if type(values) is not np.ndarray or values.dtype != np.float64 or values.size < 1 << 15:
         return NotImplemented
     if not -8 <= periods <= 8 or not np.isscalar(fill_value) and fill_value is not None:
         return NotImplemented
