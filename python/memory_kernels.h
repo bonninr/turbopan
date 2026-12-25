@@ -162,19 +162,11 @@ inline void* cached_malloc(void*, std::size_t size) {
   return p;
 }
 
-// Set for the time of one array: whoever asks writes every byte, zeros would
-// be for nothing. The allocator clears it if it went along.
-inline bool& without_zeros() {
-  static thread_local bool set = false;
-  return set;
-}
-
-inline void* cached_calloc(void* ctx, std::size_t nelem, std::size_t elsize) {
+inline void* cached_calloc(void*, std::size_t nelem, std::size_t elsize) {
   State& s = state();
   if (elsize != 0 && nelem > SIZE_MAX / elsize) return s.next.calloc(s.next.ctx, nelem, elsize);
   const std::size_t size = nelem * elsize;
   if (!is_large(s, size)) return s.next.calloc(s.next.ctx, nelem, elsize);
-  if (std::exchange(without_zeros(), false)) return cached_malloc(ctx, size);
   const std::size_t r = rounded(size);
   std::unique_lock guard(s.lock);
   void* p = take(s, r);

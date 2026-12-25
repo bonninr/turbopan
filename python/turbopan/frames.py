@@ -17,6 +17,7 @@ from pandas._libs.internals import BlockPlacement
 from pandas.core import sorting
 from pandas.core.arrays._mixins import NDArrayBackedExtensionArray
 from pandas.core.indexes.api import default_index, ensure_index_from_sequences
+from pandas.core.internals.blocks import ensure_block_shape, new_block_2d
 from pandas.core.internals.managers import BlockManager, SingleBlockManager
 from pandas.core.reshape import merge as joins
 
@@ -61,6 +62,51 @@ def _usual(frame) -> bool:
 def _made(blocks, columns, index):
     axes = [columns, index]
     return pd.DataFrame._from_mgr(BlockManager(tuple(blocks), axes, verify_integrity=False), axes)
+
+
+_MANY = 90  # blocks; pandas warns about frames of more than 100
+
+
+def set_item(self, key, value):
+    """DataFrame._set_item: a Series with the rows of the frame, or an array of
+    numbers, as the column `key`."""
+    if type(self) is not pd.DataFrame or type(key) is not str or type(self._mgr) is not BlockManager:
+        return NotImplemented
+    manager = self._mgr
+    columns, index = manager.axes
+    names, rows = places(columns), len(index)
+    if names is None or not rows or len(manager.blocks) > _MANY or not manager.blocks:
+        return NotImplemented
+    if type(value) is pd.Series:
+        other = value._mgr.axes[0]
+        if other is not index and not other.equals(index):
+            return NotImplemented
+        value, refs = value._values, value._mgr.blocks[0].refs
+    elif type(value) is np.ndarray and value.shape == (rows,) and value.dtype.kind in "biuf" and value.dtype.isnative:
+        value, refs = value.copy(), None
+    else:
+        return NotImplemented
+    found = names.get(key)
+    numbers = manager.blknos  # makes both arrays
+    if found is not None:
+        manager.iset(found[0], value, refs=refs)
+        return None
+    at = len(names)
+    axis = _names(columns, [*names, key])
+    if axis is None:
+        return NotImplemented
+    axis._cache[_PLACES] = {**names, key: (at, key)}
+    block = new_block_2d(ensure_block_shape(value, 2), BlockPlacement(slice(at, at + 1)), refs)
+    for name, old, last in (("_blknos", numbers, len(manager.blocks)), ("_blklocs", manager.blklocs, 0)):
+        longer = np.empty(at + 1, dtype=np.intp)
+        longer[:at] = old
+        longer[at] = last
+        setattr(manager, name, longer)
+    manager.axes[0] = axis
+    manager._interleaved_dtype = manager._dtypes_cache = None
+    manager._known_consolidated = False
+    manager.blocks += (block,)
+    return None
 
 
 def _names(columns, names):

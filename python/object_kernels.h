@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -189,36 +190,115 @@ class RefAdder {
   Entry cache_[kSize];
 };
 
-// A new object array whose items are about to be written, all of them. Its
-// references belong to numpy from finish() on; without that it is dropped.
+// The references of an object array, given back from several threads. An
+// object that nobody else holds is left to the thread that has the GIL.
+class RefDropper {
+ public:
+  explicit RefDropper(std::vector<PyObject*>& last) : last_(last) {}
+  ~RefDropper() {
+    for (Entry& e : cache_) flush(e);
+  }
+  void drop(PyObject* o) {
+    if (!o) return;
+    Entry& e = cache_[((reinterpret_cast<std::uintptr_t>(o) >> 4) ^ (reinterpret_cast<std::uintptr_t>(o) >> 16)) & (kSize - 1)];
+    if (e.object != o) {
+      flush(e);
+      e.object = o;
+    }
+    ++e.count;
+  }
+
+ private:
+  static constexpr std::size_t kSize = 4096;
+  struct Entry {
+    PyObject* object = nullptr;
+    std::int64_t count = 0;
+  };
+  void flush(Entry& e) {
+    if (e.count == 0) return;
+#ifndef Py_GIL_DISABLED
+#if PY_VERSION_HEX >= 0x030C0000
+    if (!_Py_IsImmortal(e.object))
+#endif
+    {
+      using Count = decltype(e.object->ob_refcnt);
+      const auto count = static_cast<Count>(e.count);
+      if (std::atomic_ref<Count>(e.object->ob_refcnt).fetch_sub(count, std::memory_order_acq_rel) == count) last_.push_back(e.object);
+    }
+#endif
+    e.count = 0;
+  }
+  std::vector<PyObject*>& last_;
+  Entry cache_[kSize];
+};
+
+inline void drop_objects(PyObject** items, std::int64_t n) {
+#ifndef Py_GIL_DISABLED
+  if (n >= 1 << 15) {
+    const int tasks = static_cast<int>(std::min<std::int64_t>(turbopan::num_threads(), n >> 14));
+    std::vector<std::vector<PyObject*>> last(static_cast<std::size_t>(tasks));
+    turbopan::parallel_run(tasks, [&](int t) {
+      RefDropper refs(last[static_cast<std::size_t>(t)]);
+      for (std::int64_t i = n * t / tasks, end = n * (t + 1) / tasks; i < end; ++i) refs.drop(items[i]);
+    });
+    for (const auto& objects : last)
+      for (PyObject* o : objects) {
+        Py_SET_REFCNT(o, 1);
+        Py_DECREF(o);
+      }
+    return;
+  }
+#endif
+  for (std::int64_t i = 0; i < n; ++i) Py_XDECREF(items[i]);
+}
+
+// A new object array whose items are about to be written, all of them. From
+// finish() on they are references that the array holds; without that they are not.
 class NewObjects {
  public:
-  explicit NewObjects(const std::vector<py::ssize_t>& shape) {
-    bool& open = detail_memory::without_zeros();
-    open = true;
-    try {
-      array_ = py::array(py::dtype("O"), shape);
-    } catch (...) {
-      open = false;
-      throw;
-    }
-    // Memory from elsewhere holds NULL; overwriting anything else would leak it.
-    ok_ = !std::exchange(open, false) || array_.size() == 0 || !items()[0];
+  explicit NewObjects(std::vector<py::ssize_t> shape) : shape_(std::move(shape)), count_(1) {
+    for (const py::ssize_t s : shape_) count_ *= s;
+    held_ = std::make_unique<Held>(Held{turbopan::Buffer(static_cast<std::size_t>(count_) * sizeof(PyObject*)), count_});
   }
   NewObjects(const NewObjects&) = delete;
   NewObjects& operator=(const NewObjects&) = delete;
-  ~NewObjects() {
-    if (array_ && ok_) std::memset(static_cast<void*>(items()), 0, static_cast<std::size_t>(array_.nbytes()));
+
+  PyObject** items() { return static_cast<PyObject**>(held_->memory.data()); }
+  py::array finish() {
+    if (!count_) return py::array(py::dtype("O"), shape_);
+    PyObject** at = items();
+    const py::capsule owner(held_.release(), "turbopan.objects", [](void* p) {
+      const std::unique_ptr<Held> held(static_cast<Held*>(p));
+      drop_objects(static_cast<PyObject**>(held->memory.data()), held->count);
+    });
+    return py::array(py::dtype("O"), shape_, at, owner);
   }
 
-  bool ok() const { return ok_; }
-  PyObject** items() { return static_cast<PyObject**>(array_.mutable_data()); }
-  py::array finish() { return std::move(array_); }
-
  private:
-  py::array array_;
-  bool ok_ = false;
+  struct Held {
+    turbopan::Buffer memory;
+    std::int64_t count;
+  };
+  std::vector<py::ssize_t> shape_;
+  std::int64_t count_;
+  std::unique_ptr<Held> held_;
 };
+
+inline py::array copy_objects(const py::array& src) {
+  require_contiguous(src, "copy_objects");
+  if (src.dtype().kind() != 'O') throw py::type_error("copy_objects: expected an object array");
+#ifdef Py_GIL_DISABLED
+  throw py::type_error("copy_objects: not available without the GIL");
+#endif
+  NewObjects result(std::vector<py::ssize_t>(src.shape(), src.shape() + src.ndim()));
+  auto* const* from = static_cast<PyObject* const*>(src.data());
+  PyObject** to = result.items();
+  turbopan::parallel_for(src.size(), 1 << 14, [&](std::int64_t lo, std::int64_t hi) {
+    RefAdder refs;
+    for (std::int64_t i = lo; i < hi; ++i) refs.add(to[i] = from[i]);
+  });
+  return result.finish();
+}
 
 // Takes along the last axis of a 1-D or 2-D object array; -1 gives `fill`
 // when allow_fill is set. Returns (status, result) like take().
@@ -235,8 +315,6 @@ inline py::tuple take_objects(const py::array& src, const Int64Array& idx, const
   if (src.ndim() == 2) shape.push_back(rows);
   shape.push_back(n);
   NewObjects result(shape);
-  if (!result.ok()) return py::make_tuple(2, py::none());
-
   PyObject* fill_ptr = fill.ptr();
   const auto status = algo::take(src.data(), sizeof(PyObject*), rows, n_src, idx.data(), n, allow_fill, &fill_ptr, result.items());
   if (status == algo::TakeStatus::OutOfBounds) return py::make_tuple(2, py::none());
@@ -294,7 +372,6 @@ inline py::list filter_arrays(const py::list& arrays, const py::array& mask) {
       std::int64_t* to = nullptr;
       if (columns[x.first].visit) {
         x.objects = std::make_unique<NewObjects>(shape_of(x, kept));
-        if (!x.objects->ok()) return false;
         to = reinterpret_cast<std::int64_t*>(x.objects->items());
       } else {
         x.numbers = output_buffer(x.rows * kept, 8);
@@ -323,6 +400,7 @@ inline py::list filter_arrays(const py::list& arrays, const py::array& mask) {
 }
 
 inline void bind_object_kernels(py::module_& m) {
+  m.def("copy_objects", &copy_objects, py::arg("values"));
   m.def("filter_arrays", &filter_arrays, py::arg("arrays"), py::arg("mask"));
   m.def("set_na", [](const py::object& na) { na_object() = py::object(na).release().ptr(); });
   m.def("factorize_objects", &factorize_objects, py::arg("values"), py::arg("sort") = false,

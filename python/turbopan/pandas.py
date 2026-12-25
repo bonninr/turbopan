@@ -65,7 +65,8 @@ SUPPORTED = ("3.1.",)
 
 _undo: list = []
 _undo_fast: list = []  # what install(fast=True) patches on top
-_FAST = False  # install(fast=True): text columns from read_csv stay flat
+_FAST = False  # columns of long tables are made when they are read
+_FLAT = False  # install(fast=True): text columns from read_csv stay flat
 _gates: list = []  # (name, gate) of every patched function
 _original: dict = {}  # patched name -> the pandas function
 _plain_gates = 0  # how many of them are there without fast=True
@@ -165,15 +166,17 @@ class _Patches:
         _rebind(changes)
 
 
-def install(strict: bool = False, fast: bool = False) -> bool:
+def install(strict: bool = False, fast: bool = False, defer: bool = True) -> bool:
     """Accelerates pandas; returns whether acceleration is active.
 
     On a pandas release this module does not know, nothing is patched
-    (``strict=True`` raises instead). ``fast=True`` also puts off work until
-    its result is read, with the same values and dtypes: text columns that
-    read_csv makes stay in flat buffers (fast_strings.FastStringArray), and a
-    filter, take, sort or merge makes the columns of its result one by one, as
-    they are used, and chains of float arithmetic run in one pass (fast_numbers).
+    (``strict=True`` raises instead). A filter, take, sort or merge of a long
+    table makes the columns of its result one by one, as they are used, and
+    chains of float arithmetic run in one pass (fast_numbers), with the same
+    values and dtypes; ``defer=False`` or TURBOPAN_DEFER=0 in the environment
+    makes everything at once. ``fast=True``
+    also keeps text columns that read_csv makes in flat buffers until their
+    texts are read (fast_strings.FastStringArray).
     """
     if not _undo:
         if not pd.__version__.startswith(SUPPORTED):
@@ -190,15 +193,15 @@ def install(strict: bool = False, fast: bool = False) -> bool:
             uninstall()
             raise
     try:
-        _set_fast(fast)
+        _set_fast(bool(fast or defer and os.environ.get("TURBOPAN_DEFER") != "0"), bool(fast))
     except BaseException:
         uninstall()
         raise
     return True
 
 
-def _set_fast(fast) -> None:
-    global _FAST, _plain_gates
+def _set_fast(fast, flat=False) -> None:
+    global _FAST, _FLAT, _plain_gates
     if fast and not _undo_fast:
         _plain_gates = len(_gates)
         patches = _Patches(_undo_fast)
@@ -209,9 +212,9 @@ def _set_fast(fast) -> None:
         while _undo_fast:
             _undo_fast.pop()()
         del _gates[_plain_gates:]
-    _FAST = bool(fast)
+    _FAST, _FLAT = fast, flat
     for _, gate in _gates:  # pending frames answer calls of every size
-        gate.least = -abs(gate.least) if fast else abs(gate.least)
+        gate.least = -abs(gate.least) if _FLAT else abs(gate.least)
 
 
 def _patch(to) -> None:
@@ -399,7 +402,9 @@ def _patch(to) -> None:
     to.function("rolling_median", aggregations, "roll_median_c", _roll_median, first, dates.LEAST)
     for attr in ("sort_values", "set_index", "rename", "nlargest", "nsmallest", "query"):
         to.method(f"frame_{attr}", pd.DataFrame, attr, getattr(frames, attr))
+    to.method("copy_text", blocks.Block, "copy", _copy_block)
     to.method("frame_drop", pd.DataFrame, "drop", frames.drop)
+    to.method("frame_insert", pd.DataFrame, "_set_item", frames.set_item)
     to.method("frame_head", NDFrame, "head", frames.head)
     to.method("loc_column", indexing._LocationIndexer, "__getitem__", frames.loc_column)
     to.function("frame_concat", concat, "concat", frames.concat)
@@ -859,6 +864,17 @@ def _factorize_keys(lk, rk, sort=True, how=None):
         return NotImplemented
     found = _joint_codes(lk, rk, bool(sort))
     return NotImplemented if found is None else found
+
+
+def _copy_block(self, *, deep):
+    """Block.copy of a column of text, whose references several threads count."""
+    values = self.values
+    if not deep or type(values) is not pd.arrays.StringArray:
+        return NotImplemented
+    objects = values._ndarray
+    if objects.size < MIN_ELEMENTS or not objects.flags.c_contiguous:
+        return NotImplemented
+    return type(self)(values._from_backing_data(kernels.copy_objects(objects)), placement=self._mgr_locs, ndim=self.ndim)
 
 
 def _isin(comps, values):
@@ -2510,7 +2526,7 @@ def _csv_frame(filepath, kwds):
     text_dtype = pd.StringDtype(na_value=np.nan)  # what pandas infers for text
     if text_dtype.storage != "python":
         return None
-    found = kernels.scan_csv(filepath, kwds.get("delimiter", ","), _FAST)
+    found = kernels.scan_csv(filepath, kwds.get("delimiter", ","), _FLAT)
     if isinstance(found, str):
         return None  # the reason
     names, columns = found
@@ -2526,7 +2542,8 @@ def _csv_frame(filepath, kwds):
 
     if not columns:
         return None
-    return build.frame_of_arrays([text(c) for c in columns], pd.RangeIndex(len(columns[0])), pd.Index(names))
+    columns = [text(c) for c in columns]
+    return build.frame_of_arrays(columns, pd.RangeIndex(len(columns[0])), pd.Index(names))
 
 
 # A small file read by _csv_small, for the _read_csv that follows: (kwds, frame).

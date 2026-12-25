@@ -413,6 +413,16 @@ def _delegate(name, attr):
         return property(lambda self: getattr(self._inner(), name))
     if isinstance(attr, (classmethod, staticmethod)):
         return None
+    if name == "__array_ufunc__":
+
+        def ufunc(self, function, method, *inputs, **kwargs):
+            # numpy asks again for as long as one of the inputs is a FastStringArray
+            inputs = [x._inner() if type(x) is FastStringArray else x for x in inputs]
+            if "out" in kwargs:
+                kwargs["out"] = tuple(x._inner() if type(x) is FastStringArray else x for x in kwargs["out"])
+            return getattr(function, method)(*inputs, **kwargs)
+
+        return ufunc
     if callable(attr):
 
         def method(self, *args, **kwargs):

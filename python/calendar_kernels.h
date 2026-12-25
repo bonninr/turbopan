@@ -69,7 +69,6 @@ inline py::object date_objects(const Int64Array& values, std::int64_t ticks_per_
   const std::int64_t* v = values.data();
   const std::int64_t n = values.size();
   NewObjects result({n});
-  if (!result.ok()) return py::none();
   PyObject** out = result.items();
   struct Known {
     std::int64_t day = std::numeric_limits<std::int64_t>::min();

@@ -47,7 +47,6 @@ inline RegexRef make_regex(const Int64Array& nodes, int first, int groups, int l
 // share its object.
 inline py::array text_objects(const algo::TextPiece* pieces, std::int64_t n, std::int64_t step, PyObject* missing) {
   NewObjects result({n});
-  if (!result.ok()) throw std::bad_alloc();
   PyObject** out = result.items();
   struct Recent {
     const algo::TextPiece* piece = nullptr;
