@@ -603,6 +603,8 @@ def _lexsort_indexer(keys, orders=None, na_position="last", key=None, codes_give
     arrays = [_sort_key(k) for k in keys]
     if any(k is None for k in arrays):
         return NotImplemented
+    if na_position == "first" and any(k.dtype.kind == "f" and np.isinf(k).any() and np.isnan(k).any() for k in arrays):
+        return NotImplemented  # pandas takes a missing number for an infinite one
     return kernels.argsort_keys(arrays, [bool(o) for o in orders], na_position == "last")
 
 

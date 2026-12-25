@@ -91,12 +91,14 @@ struct VarCell {  // Welford, merged with Chan's formula
   }
 };
 
-// SumCell and VarCell for two columns at a time, bit for bit; NaN is skipped.
+// SumCell, MeanCell and VarCell for two columns at a time, bit for bit; NaN is
+// skipped.
+template <bool kMean>
 struct SumTwo {
   Two s, c, n;
   TURBOPAN_INLINE void add_raw(Two v, Two counts) {
     const Two y = v - c, t = s + y, lost = t - s - y;
-    c = pick(counts, lost & (lost == lost), c);
+    c = pick(counts, lost & (kMean ? lost == lost : t - t == Two(0.0)), c);
     s = pick(counts, t, s);
   }
   TURBOPAN_INLINE void add(Two v) {
@@ -135,7 +137,7 @@ void feed(Cell& cell, V v) {
   if constexpr (std::is_floating_point_v<V>) {
     if (v != v) return;
   }
-  if constexpr (std::is_same_v<Cell, SumCell> || std::is_same_v<Cell, VarCell>) cell.add(static_cast<double>(v));
+  if constexpr (std::is_same_v<Cell, SumCell> || std::is_same_v<Cell, MeanCell> || std::is_same_v<Cell, VarCell>) cell.add(static_cast<double>(v));
   else cell.add(v);
 }
 

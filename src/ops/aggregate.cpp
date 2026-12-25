@@ -172,9 +172,9 @@ bool aggregate_lanes(Agg op, const LabelledRows& rows, const Lanes& at, i64 min_
     };
     const Two nan(kNaN), least(static_cast<double>(min_count)), zero(0.0), free(static_cast<double>(ddof));
     if (op == Agg::Sum) {
-      ok = rows.aggregate<SumTwo, P>(at, [&](i64 g, size_t p, const SumTwo& c) { put(g, p, c.n, pick(c.n >= least, c.s, nan)); });
+      ok = rows.aggregate<SumTwo<false>, P>(at, [&](i64 g, size_t p, const SumTwo<false>& c) { put(g, p, c.n, pick(c.n >= least, c.s, nan)); });
     } else if (op == Agg::Mean) {
-      ok = rows.aggregate<SumTwo, P>(at, [&](i64 g, size_t p, const SumTwo& c) { put(g, p, c.n, pick(c.n > zero, c.s / c.n, nan)); });
+      ok = rows.aggregate<SumTwo<true>, P>(at, [&](i64 g, size_t p, const SumTwo<true>& c) { put(g, p, c.n, pick(c.n > zero, c.s / c.n, nan)); });
     } else {
       ok = rows.aggregate<VarTwo, P>(at, [&](i64 g, size_t p, const VarTwo& c) {
         const Two var = pick(c.n > free, c.m2 / (c.n - free), nan);
@@ -211,7 +211,7 @@ bool aggregate_column(Agg op, const LabelledRows& rows, const V* values, i64 min
         });
       }
     case Agg::Mean:
-      return rows.aggregate<SumCell>(values, [&](i64 g, const SumCell& c) {
+      return rows.aggregate<MeanCell>(values, [&](i64 g, const MeanCell& c) {
         counts[g] = c.n;
         od[g] = c.n > 0 ? c.s / static_cast<double>(c.n) : kNaN;
       });

@@ -230,5 +230,20 @@ def names_apart():
 
 case("names", names_apart, "group_values", "group_several", "get_grouper", "group_codes", "group_ids")
 
+# --- sums past the largest number, infinite keys ---------------------------------
+for n in (30, 3_000, 200_000):
+    huge = pd.DataFrame({"k": np.arange(n) % 3, "j": np.arange(n) % 2, "x": np.resize([1e308, -1e308, 1.5], n), "y": np.resize([1e308, 1e308, np.inf, -1e308, -np.inf], n)})
+    for how in ("sum", "mean"):
+        for by in ("k", ["k", "j"]):
+            for what in ("x", ["x"], ["x", "y"]):
+                case(f"huge {n} {how} {by} {what}", lambda huge=huge, how=how, by=by, what=what: getattr(huge.groupby(by)[what], how)())
+        case(f"huge {n} {how} pivot", lambda huge=huge, how=how: huge.pivot_table("x", "k", "j", aggfunc=how))
+    ends = pd.DataFrame({"a": np.resize([np.inf, np.nan, -np.inf, 2.0, np.nan], n), "b": np.arange(n) % 4})
+    for by in (["a", "b"], ["b", "a"]):
+        for up in (True, False, [True, False]):
+            case(f"infinite keys {n} {by} {up}", lambda ends=ends, by=by, up=up: ends.sort_values(by, ascending=up, na_position="first"))
+    inputs += [huge, ends]
+
+
 if __name__ == "__main__":
     sys.exit(main(*inputs))

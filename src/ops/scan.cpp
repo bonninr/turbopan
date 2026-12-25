@@ -399,12 +399,13 @@ class FloatCells final : public GroupColumn {
   std::vector<i64> missing_;
 };
 
-struct AddCell {  // SumCell without its count
+template <bool kMean>
+struct AddCell {  // SumCell and MeanCell without their count
   double s = 0, c = 0;
   void add(double v) {
     const double y = v - c, t = s + y;
-    c = (t - s) - y;
-    if (c != c) c = 0;  // an infinity was added
+    const double lost = (t - s) - y;
+    c = (kMean ? lost == lost : t - t == 0) ? lost : 0;
     s = t;
   }
   void merge(const AddCell& o) { add(o.s), add(-o.c); }
@@ -472,8 +473,8 @@ std::unique_ptr<GroupColumn> group_column(const Output& o, const Plan& plan, i64
   switch (o.op) {
     case Agg::Sum:
       if (ints) return std::make_unique<GroupCells<WholeSum, i64>>(o, plan, span);
-      [[fallthrough]];
-    case Agg::Mean: return std::make_unique<FloatCells<AddCell>>(o, plan, span);
+      return std::make_unique<FloatCells<AddCell<false>>>(o, plan, span);
+    case Agg::Mean: return std::make_unique<FloatCells<AddCell<true>>>(o, plan, span);
     case Agg::Min:
       if (ints) return std::make_unique<GroupCells<WholeEnd<true>, i64>>(o, plan, span);
       return std::make_unique<FloatCells<EndCell<true>>>(o, plan, span);

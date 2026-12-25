@@ -313,6 +313,8 @@ def bins_to_cuts(x_idx, bins, right=True, labels=None, precision=3, include_lowe
     if edges is None or values is None or not (edges[1:] > edges[:-1]).all():
         return NotImplemented
     if labels is None:
+        if any(1e280 < abs(x) < np.inf for x in (edges[0], edges[1], edges[-2], edges[-1])):
+            return NotImplemented  # rounding the labels overflows, with a warning each time
         labels = tile._format_labels(bins, precision, right=right, include_lowest=include_lowest)
         if not labels.is_unique:
             return NotImplemented

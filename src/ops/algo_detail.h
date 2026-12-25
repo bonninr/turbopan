@@ -190,27 +190,31 @@ class Scatter {
 // Scattered output of n records leaves the last-level cache.
 inline bool should_stream(i64 n) { return n >= (i64{1} << 18); }
 
-// A Kahan-compensated sum, like pandas' group_sum and group_mean.
-struct SumCell {
+// A Kahan-compensated sum, like pandas' group_sum, or its group_mean, which
+// keeps an infinite correction: a mean whose sum overflows is NaN there.
+template <bool kMean>
+struct SumCellOf {
   double s = 0, c = 0;
   i64 n = 0;
   void add_raw(double v) {
     const double y = v - c;
     const double t = s + y;
-    c = (t - s) - y;
-    if (c != c) c = 0;  // an infinity was added
+    const double lost = (t - s) - y;  // finite where t is
+    c = (kMean ? lost == lost : t - t == 0) ? lost : 0;
     s = t;
   }
   void add(double v) {
     add_raw(v);
     ++n;
   }
-  void merge(const SumCell& o) {
+  void merge(const SumCellOf& o) {
     add_raw(o.s);
     add_raw(-o.c);
     n += o.n;
   }
 };
+using SumCell = SumCellOf<false>;
+using MeanCell = SumCellOf<true>;
 
 // ---------------------------------------------------------------------------
 // Keys: every kind maps to a u64 whose unsigned order is the value order.

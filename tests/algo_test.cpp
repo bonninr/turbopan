@@ -197,6 +197,25 @@ TEST(group_aggregates) {
   }
 }
 
+TEST(group_sums_past_the_largest_number) {
+  using algo::Agg;
+  const double most = std::numeric_limits<double>::max(), inf = std::numeric_limits<double>::infinity();
+  for (const i64 n : {i64{30}, i64{300000}}) {
+    for (const i64 cols : {i64{1}, i64{3}}) {
+      std::vector<i64> labels(static_cast<std::size_t>(n));
+      for (std::size_t i = 0; i < labels.size(); ++i) labels[i] = static_cast<i64>(i % 3);
+      std::vector<double> v(static_cast<std::size_t>(n * cols));
+      for (std::size_t i = 0; i < v.size(); ++i) v[i] = i % 3 == 0 ? most : i % 3 == 1 ? -most : 1.0;
+      std::vector<double> out(static_cast<std::size_t>(3 * cols));
+      std::vector<i64> counts(out.size());
+      CHECK(algo::group_agg(Agg::Sum, labels.data(), n, 3, v.data(), true, cols, 0, 1, out.data(), counts.data()));
+      for (std::size_t g = 0; g < out.size(); g += 3) CHECK(out[g] == inf && out[g + 1] == -inf && out[g + 2] == static_cast<double>(n / 3));
+      CHECK(algo::group_agg(Agg::Mean, labels.data(), n, 3, v.data(), true, cols, 0, 1, out.data(), counts.data()));
+      for (std::size_t g = 0; g < out.size(); g += 3) CHECK(out[g] != out[g] && out[g + 1] != out[g + 1] && out[g + 2] == 1.0);
+    }
+  }
+}
+
 TEST(join_matches_nested_loop_order) {
   struct Shape {
     i64 nl, nr, span, scale;
