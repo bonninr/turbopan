@@ -13,7 +13,8 @@ Status: draft for pandas 3.1.
 ## What may differ from pandas
 
 - The order of ties under the default, unstable sort: always stable here.
-- The last bits of floating-point sums: another order of addition, the same one on every processor.
+- The last bits of floating-point sums, and of rolling windows in long columns: another order of addition, the same one on every processor. A sum whose parts cancel out may be a different tiny number instead of zero.
+- Warnings of numpy about overflow and invalid values in long columns: some are left out.
 
 ## Speed
 
@@ -87,17 +88,18 @@ Single operations without fast mode, 1,000,000 rows (`python bench/bench_dropin.
 
 On an Intel Core i3-3220 (2012: 2 cores, 4 threads, SSE4.2 without AVX2) the same operations reach **5.97x** against pandas and **1.96x** against polars in its build for such processors. Highest against pandas: groupby rank 27.3x, str sort 19.0x. Lowest: `a < b` 0.99x, `a + b` 1.26x, `a * 2.5` 1.36x.
 
-Whole programs without fast mode, over made-up tables in the shape of well-known ones, on an AMD Ryzen 9 5900X with 12 cores: the median of 3 rounds, and one run in a new process.
+Whole programs without fast mode, over made-up data in the shape of well-known tables, on an AMD Ryzen 9 5900X with 12 cores: the median of 5 rounds, and one run in a new process (`python bench/programs.py --rounds 5`, and with `--first`):
 
-| Program | Rows | pandas | turbopan | Gain | First run |
+| Program | Rows | pandas ms | turbopan ms | Faster | First run |
 |---|---|---|---|---|---|
-| ratings: merges, pivot table, top lists | 1,000,209 | 601 ms | 31 ms | 19.1x | 12.9x |
-| names by year: ranks, shares, pivot table | 2,211,630 | 1513 ms | 95 ms | 16.0x | 11.4x |
-| passengers: text, bins, crosstab, dummies | 200,000 | 288 ms | 35 ms | 8.3x | 6.3x |
-| orders: duplicates, masks, named groups | 541,909 | 231 ms | 39 ms | 5.9x | 4.8x |
-| passengers | 891 | 15.8 ms | 2.7 ms | 5.8x | 3.3x |
-| flights: CSV, dates, groups | 336,776 | 258 ms | 46 ms | 5.6x | 4.6x |
-| prices: windows, resampling, correlation | 2,520 | 4.5 ms | 1.4 ms | 3.3x | 1.8x |
+| ratings: merges, pivot table, top lists | 1,000,209 | 470.3 | 31.2 | 15.07x | 13.32x |
+| names by year: ranks, shares, pivot table | 2,211,630 | 1350.5 | 98.1 | 13.76x | 11.84x |
+| passengers: text, bins, crosstab, dummies | 200,000 | 286.6 | 39.1 | 7.34x | 6.61x |
+| passengers | 891 | 15.8 | 2.8 | 5.71x | 3.37x |
+| orders: duplicates, masks, named groups | 541,909 | 205.5 | 36.5 | 5.63x | 4.71x |
+| flights: CSV, dates, groups | 336,776 | 236.7 | 44.3 | 5.34x | 4.30x |
+| prices: windows, resampling, correlation | 2,520 | 4.1 | 1.2 | 3.47x | 1.72x |
+| geometric mean | | | | **7.10x** | **5.33x** |
 
 Small tables take shorter ways through the steps of pandas; the objects, names, types and errors are the same.
 
