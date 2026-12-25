@@ -30,20 +30,13 @@ COLUMNS["category"] = texts(3_000, 9).astype("category")
 COLUMNS["surrogate"] = pd.Series(["\ud800", "a", "\U0001f600", ""] * 300, dtype=object, name="t")
 
 
-def ordered(column, **options):
-    """Sorted by a sort that leaves ties open: the texts, and rows that fit them."""
-    found = column.sort_values(**options)
-    assert sorted(found.index) == sorted(column.index) and column.loc[found.index].equals(found)
-    return found.reset_index(drop=True)
-
-
 def calls(s):
     n = np.arange(len(s))
     frame = pd.DataFrame({"t": s.array, "n": n % 3, "v": n * 0.5})
     sorts = [(f"sort {list(o)}", lambda o=o: s.sort_values(kind="stable", **o)) for o in ({}, {"ascending": False}, {"na_position": "first"}, {"ascending": False, "na_position": "first"}, {"ignore_index": True}, {"key": lambda x: x.str[::-1] if x.dtype != object else x})]
     counts = [(f"counts {o}", lambda o=o: s.value_counts(**o)) for o in ({}, {"dropna": False}, {"normalize": True}, {"ascending": True}, {"sort": False})]
     return attempts(sorts + counts + [
-        ("ordered", lambda: ordered(s)), ("ordered down", lambda: ordered(s, ascending=False)), ("argsort", lambda: s.argsort(kind="stable")), ("array argsort", lambda: s.array.argsort(kind="stable")),
+        ("any order", lambda: s.sort_values()), ("any order down", lambda: s.sort_values(ascending=False)), ("any argsort", lambda: s.argsort()), ("any frame", lambda: frame.sort_values("t")), ("any index", lambda: frame.set_index("t").sort_index()), ("group value_counts", lambda: frame.groupby("t")["n"].value_counts()), ("argsort", lambda: s.argsort(kind="stable")), ("array argsort", lambda: s.array.argsort(kind="stable")),
         ("frame", lambda: frame.sort_values("t", kind="stable")), ("two keys", lambda: frame.sort_values(["n", "t"])), ("index", lambda: frame.set_index("t").sort_index(kind="stable")), ("index down", lambda: frame.set_index("t").sort_index(kind="stable", ascending=False)),
         ("factorize", lambda: pd.factorize(s)), ("factorize sort", lambda: pd.factorize(s, sort=True)), ("factorize gaps", lambda: pd.factorize(s, use_na_sentinel=False)), ("factorize array", lambda: pd.factorize(s.array, sort=True)), ("factorize index", lambda: pd.Index(s).factorize()),
         ("unique", lambda: s.unique()), ("unique values", lambda: pd.unique(s.to_numpy())), ("unique index", lambda: pd.Index(s).unique()), ("nunique", lambda: s.nunique()), ("nunique gaps", lambda: s.nunique(dropna=False)), ("frame nunique", lambda: frame.nunique()), ("is_unique", lambda: s.is_unique), ("mode", lambda: s.mode()), ("mode gaps", lambda: s.mode(dropna=False)),

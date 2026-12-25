@@ -283,7 +283,11 @@ def frame(filepath, w, kwds, flat):
     labels = [names[k] for k in kept]
     arrays = [text(columns[k]) for k in kept]
     arrays = [pd.arrays.DatetimeArray._simple_new(x[np.newaxis], dtype=x.dtype) if x.dtype.kind == "M" else x for x in arrays]
-    return build.frame_of_arrays(arrays, rows, pd.Index(labels))
+    if all(type(label) is str for label in labels):  # as pd.Index(labels) makes it, without the look for a type
+        header = pd.Index._simple_new(array_type._simple_new(np.array(labels, dtype=object), text_dtype))
+    else:
+        header = pd.Index(labels)
+    return build.frame_of_arrays(arrays, rows, header)
 
 
 def _header(raw):

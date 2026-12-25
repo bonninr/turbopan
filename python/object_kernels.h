@@ -102,6 +102,25 @@ inline py::object argsort_objects(const py::array& values, bool ascending, bool 
   return buffer_to_numpy(std::move(out), py::dtype::of<std::int64_t>(), {n});
 }
 
+// Whether two neighbours in a sorted order are the same text.
+inline bool has_ties(const py::array& values, const py::array_t<std::int64_t, py::array::c_style>& order) {
+  const void* const* data = object_data(values, "has_ties");
+  const std::int64_t n = values.size();
+  if (order.ndim() != 1 || order.size() != n) throw py::value_error("has_ties: bad order");
+  const std::int64_t* at = order.data();
+  StrRef before;
+  for (std::int64_t i = 0; i < n; ++i) {
+    StrRef s;
+    if (at[i] < 0 || at[i] >= n) throw py::value_error("has_ties: bad order");
+    if (!resolve_object(data[at[i]], &s)) return true;
+    if (i && !s.missing() && !before.missing() && s.length == before.length && s.width == before.width &&
+        std::memcmp(s.data, before.data, static_cast<std::size_t>(s.length) * static_cast<std::size_t>(s.width)) == 0)
+      return true;
+    before = s;
+  }
+  return false;
+}
+
 inline double repeated_share(const py::array& values) {
   return algo::repeated_share(object_data(values, "repeated_share"), values.size());
 }
@@ -328,6 +347,7 @@ inline void bind_object_kernels(py::module_& m) {
   m.def("factorize_objects", &factorize_objects, py::arg("values"), py::arg("sort") = false,
         py::arg("other") = py::none());
   m.def("match_string_keys", &match_string_keys, py::arg("build"), py::arg("probe"));
+  m.def("has_ties", &has_ties, py::arg("values"), py::arg("order"));
   m.def("argsort_objects", &argsort_objects, py::arg("values"), py::arg("ascending") = true, py::arg("na_last") = true);
   m.def("repeated_share", &repeated_share, py::arg("values"));
   m.def("str_len", &str_len, py::arg("values"));

@@ -16,12 +16,15 @@ LEAST = 500
 
 
 def argsort(items, kind="quicksort", ascending=True, na_position="last", key=None, mask=None):
-    """sorting.nargsort."""
+    """sorting.nargsort. Rows with the same text stand in the order that numpy's
+    unstable sort gives them unless the call asks for a stable one."""
     if key is not None or na_position not in ("last", "first") or type(ascending) is not bool or isinstance(items, (pd.RangeIndex, pd.MultiIndex)):
         return NotImplemented
     texts = objects(items, LEAST)
     order = None if texts is None else kernels.argsort_objects(texts, ascending, na_position == "last")
-    return NotImplemented if order is None else order
+    if order is None or (kind not in ("stable", "mergesort") and kernels.has_ties(texts, order)):
+        return NotImplemented
+    return order
 
 
 def factorize(values, sort=False, use_na_sentinel=True, size_hint=None):
