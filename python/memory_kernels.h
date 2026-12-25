@@ -22,11 +22,16 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 namespace turbopan_py {
 
@@ -332,8 +337,25 @@ inline void release_kept(State& s) {
 // Makes the caching handler numpy's handler in the current context. The
 // caller checks that numpy is at least 1.22. min_bytes counts from the first
 // call on.
+// Lets the C library keep the memory of freed blocks at once as it does by
+// itself after a block of 32 MiB was freed. That never happens where the
+// handler above keeps the large blocks, and then blocks of some 100 KiB go back
+// to the system at every free, for page faults at the next use.
+inline void keep_freed_memory() {
+#if defined(__GLIBC__)
+  static std::once_flag once;
+  std::call_once(once, [] {
+    const char* tuned = std::getenv("GLIBC_TUNABLES");
+    if ((tuned && std::strstr(tuned, "glibc.malloc.")) || std::getenv("MALLOC_MMAP_THRESHOLD_") || std::getenv("MALLOC_TRIM_THRESHOLD_")) return;
+    mallopt(M_MMAP_THRESHOLD, 32 << 20);
+    mallopt(M_TRIM_THRESHOLD, 64 << 20);
+  });
+#endif
+}
+
 inline bool install_allocator(std::size_t min_bytes, std::size_t max_bytes) {
   using namespace detail_memory;
+  keep_freed_memory();
   void** api = numpy_api();
   if (!api) return false;
   const auto get = reinterpret_cast<GetHandler>(api[305]);

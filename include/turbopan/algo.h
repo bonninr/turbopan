@@ -181,6 +181,28 @@ bool roll(Roll op, const double* values, std::int64_t n, const std::int64_t* sta
 // clipped to [0, n]. Infinities count as missing values, as pandas makes them.
 void roll_fixed(Roll op, const double* values, std::int64_t n, std::int64_t window, std::int64_t start_shift,
                 std::int64_t end_shift, std::int64_t min_periods, int ddof, double* out);
+// The same for each of the columns, n values after n values, with the threads
+// this is worth.
+void roll_fixed_columns(Roll op, const double* values, std::int64_t columns, std::int64_t n, std::int64_t window, std::int64_t start_shift,
+                        std::int64_t end_shift, std::int64_t min_periods, int ddof, double* out);
+
+// The bin of each value: the k with edges[k] < value <= edges[k + 1], or with
+// `right` false edges[k] <= value < edges[k + 1]; -1 outside and for NaN. With
+// `lowest` a value on the first edge is in the first bin either way. The edges
+// grow, m of them, at most 128 bins.
+void bins_of(const double* values, std::int64_t n, const double* edges, std::int64_t m, bool right, bool lowest, std::int8_t* out);
+
+// The correlation of each pair of the k columns, or with `cov` the covariance,
+// over the rows where both have a finite value; NaN below min_rows of them.
+// Steps are in numbers. The arithmetic is that of pandas, bit for bit.
+void correlations(const double* values, std::int64_t row_step, std::int64_t column_step, std::int64_t n, std::int64_t k, bool cov,
+                  std::int64_t min_rows, double* out);
+
+// The exponentially weighted mean or sum of the values so far, over windows
+// that begin with the first one. NaN and infinities are missing.
+void ewm(const double* values, std::int64_t n, double com, std::int64_t min_periods, bool adjust, bool ignore_missing, bool mean, double* out);
+void ewm_columns(const double* values, std::int64_t columns, std::int64_t n, double com, std::int64_t min_periods, bool adjust,
+                 bool ignore_missing, bool mean, double* out);
 
 // The values at the places at[0] <= at[1] <= ... of the sorted column, which
 // holds no NaN. float64 or int64; places from 0 to n - 1.
@@ -191,6 +213,21 @@ void order_statistics(const std::int64_t* values, std::int64_t n, const std::vec
 // with `right` also those equal to it. A NaN comes after all bounds.
 void place_among(const double* values, std::int64_t n, const double* bounds, std::int64_t count, bool right, std::int64_t* out);
 void place_among(const std::int64_t* values, std::int64_t n, const std::int64_t* bounds, std::int64_t count, bool right, std::int64_t* out);
+
+// For each of `columns` columns of n doubles (NaN is missing) or int64 (`whole`),
+// with the given steps in bytes: count, mean, deviation, least, the linear
+// quantiles at `shares`, most. Up to 2^15 numbers the rounding is numpy's.
+// false: a sum is not finite or may lose digits, or the sign of a zero matters.
+bool describe(const void* values, bool whole, std::int64_t column_step, std::int64_t step, std::int64_t columns, std::int64_t n,
+              const double* shares, std::int64_t asked, double* out);
+
+// The sum (0), mean (1), least (2), most (3) or variance (4) of n <= 2^15 doubles,
+// of which NaN is missing, with the rounding of numpy. false as for describe,
+// for a sum of zero, and when no number, or for the variance no more than ddof, is there.
+bool column_total(const double* v, std::int64_t n, int how, std::int64_t ddof, double* out);
+
+// out[g * n + i] = codes[i] == g, for codes below `groups`; one below 0 is of no group.
+void one_hot(const std::int64_t* codes, std::int64_t n, std::int64_t groups, std::uint8_t* out);
 
 enum class DateField { Year, Month, Day, Hour, Minute, Second, DayOfWeek, DayOfYear, Quarter, DaysInMonth };
 // Calendar field of timestamps counted in 1/ticks_per_second seconds since

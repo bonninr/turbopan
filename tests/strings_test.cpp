@@ -254,6 +254,81 @@ TEST(medians_and_membership) {
   }
 }
 
+TEST(describe_columns) {
+  std::mt19937_64 rng(21);
+  const std::vector<double> shares = {0, 0.25, 0.5, 0.9, 1};
+  for (const i64 n : {i64{1}, i64{2}, i64{9}, i64{1000}, i64{70000}, i64{300000}}) {
+    for (const i64 columns : {i64{1}, i64{5}}) {
+      std::vector<double> v;
+      for (i64 i = 0; i < n * columns; ++i) v.push_back(rng() % 6 == 0 ? kNaN : static_cast<double>(rng() % 4001) / 16 - 100);
+      const i64 rows = static_cast<i64>(shares.size()) + 5;
+      // Once with the columns one after the other and once with rows together.
+      for (const bool across : {false, true}) {
+        std::vector<double> laid(v.size()), out(static_cast<std::size_t>(rows * columns));
+        for (i64 c = 0; c < columns; ++c)
+          for (i64 i = 0; i < n; ++i) laid[static_cast<std::size_t>(across ? i * columns + c : c * n + i)] = v[static_cast<std::size_t>(c * n + i)];
+        CHECK(algo::describe(laid.data(), false, across ? 8 : 8 * n, across ? 8 * columns : 8, columns, n, shares.data(), static_cast<i64>(shares.size()), out.data()));
+        bool ok = true;
+        const auto near = [&](double got, double want) { ok &= want != want ? got != got : std::fabs(got - want) <= 1e-9 * (1 + std::fabs(want)); };
+        for (i64 c = 0; c < columns; ++c) {
+          std::vector<double> kept;
+          for (i64 i = 0; i < n; ++i)
+            if (const double x = v[static_cast<std::size_t>(c * n + i)]; x == x) kept.push_back(x);
+          std::sort(kept.begin(), kept.end());
+          const double* got = out.data() + c * rows;
+          const auto m = static_cast<double>(kept.size());
+          double sum = 0, squares = 0;
+          for (const double x : kept) sum += x;
+          for (const double x : kept) squares += (x - sum / m) * (x - sum / m);
+          near(got[0], m);
+          near(got[1], kept.empty() ? kNaN : sum / m);
+          near(got[2], kept.size() < 2 ? kNaN : std::sqrt(squares / (m - 1)));
+          near(got[3], kept.empty() ? kNaN : kept.front());
+          for (std::size_t k = 0; k < shares.size(); ++k) {
+            if (kept.empty()) {
+              near(got[4 + k], kNaN);
+              continue;
+            }
+            const double at = shares[k] * (m - 1);
+            const auto low = static_cast<std::size_t>(at);
+            const double next = kept[std::min(low + 1, kept.size() - 1)];
+            near(got[4 + k], kept[low] + (next - kept[low]) * (at - static_cast<double>(low)));
+          }
+          near(got[rows - 1], kept.empty() ? kNaN : kept.back());
+        }
+        CHECK(ok);
+      }
+    }
+  }
+}
+
+TEST(one_hot_and_weights) {
+  std::mt19937_64 rng(22);
+  for (const i64 n : {i64{0}, i64{1}, i64{31}, i64{33}, i64{5000}, i64{200000}}) {
+    std::vector<i64> codes;
+    for (i64 i = 0; i < n; ++i) codes.push_back(static_cast<i64>(rng() % 8) - 1);
+    std::vector<std::uint8_t> out(static_cast<std::size_t>(7 * n), 9);
+    algo::one_hot(codes.data(), n, 7, out.data());
+    bool ok = true;
+    for (i64 g = 0; g < 7; ++g)
+      for (i64 i = 0; i < n; ++i) ok &= out[static_cast<std::size_t>(g * n + i)] == (codes[static_cast<std::size_t>(i)] == g ? 1 : 0);
+    CHECK(ok);
+  }
+  std::vector<double> v = {kNaN, 1, kNaN, 4, INFINITY, 2}, out(6);
+  algo::ewm(v.data(), 6, 1, 1, true, true, true, out.data());
+  // Weights 1/2 for each value further back.
+  CHECK(out[0] != out[0]);
+  CHECK_EQ(out[1], 1.0);
+  CHECK_EQ(out[2], 1.0);
+  CHECK_EQ(out[3], (0.5 * 1 + 4) / 1.5);
+  CHECK_EQ(out[4], out[3]);
+  CHECK(std::fabs(out[5] - (0.25 * 1 + 0.5 * 4 + 2) / 1.75) < 1e-15);
+  algo::ewm(v.data(), 6, 1, 2, false, false, false, out.data());
+  CHECK(out[1] != out[1]);
+  CHECK_EQ(out[3], 0.25 * 1 + 4);
+  CHECK_EQ(out[5], 0.25 * 4.25 + 2);
+}
+
 TEST(rolling_windows) {
   std::mt19937_64 rng(13);
   const i64 n = 150000;

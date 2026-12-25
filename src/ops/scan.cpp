@@ -92,7 +92,7 @@ bool list_rows(const Scan& scan, int join, Buffer& out) {
   out = make<i64>(start.back());
   parallel_run(parts, [&](int t) {
     const auto k = static_cast<size_t>(t);
-    if (counts[k]) std::memcpy(as<i64>(out) + start[k], found[k].data(), static_cast<size_t>(counts[k]) * 8);
+    if (counts[k]) copy_bytes(as<i64>(out) + start[k], found[k].data(), static_cast<size_t>(counts[k]) * 8);
   });
   return true;
 }

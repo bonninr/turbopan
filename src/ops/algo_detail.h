@@ -21,6 +21,7 @@
 #endif
 
 #include "turbopan/algo.h"
+#include "turbopan/copy.h"
 #include "turbopan/parallel.h"
 
 namespace turbopan::algo::detail {
@@ -33,7 +34,7 @@ constexpr i64 kGrain = 1 << 15;
 constexpr u64 kSign = u64{1} << 63;
 
 inline int chunk_count(i64 n, i64 grain = kGrain) {
-  return static_cast<int>(std::clamp<i64>((n + grain - 1) / grain, 1, num_threads()));
+  return static_cast<int>(std::clamp<i64>(n / grain, 1, num_threads()));
 }
 
 // f(chunk, lo, hi) over `chunks` contiguous ranges.

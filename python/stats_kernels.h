@@ -2,8 +2,10 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 
 #include "turbopan/parallel.h"
+#include "turbopan/two.h"
 #include "numpy_kernels.h"
 
 namespace turbopan_py {
@@ -105,19 +107,71 @@ inline py::object roll(const std::string& how, const Float64Array& values, const
   return buffer_to_numpy(std::move(out), py::dtype::of<double>(), {windows});
 }
 
-// Over fixed windows; see algo::roll_fixed.
-inline py::array roll_fixed(const std::string& how, const Float64Array& values, std::int64_t window,
-                            std::int64_t start_shift, std::int64_t end_shift, std::int64_t min_periods, int ddof) {
-  const algo::Roll op = roll_op(how);
-  if (values.ndim() != 1) throw py::value_error("roll_fixed: expected a 1-D array");
-  const std::int64_t n = values.size();
-  Buffer out = output_buffer(n, 8);
+// f(values, columns, n, out) for a row or a (columns, n) block.
+template <class F>
+py::array each_column(const Float64Array& values, F&& f) {
+  if (values.ndim() != 1 && values.ndim() != 2) throw py::value_error("expected a row or a block of rows");
+  const bool block = values.ndim() == 2;
+  const std::int64_t columns = block ? values.shape(0) : 1, n = values.shape(block ? 1 : 0);
+  Buffer out = output_buffer(columns * n, 8);
   {
     py::gil_scoped_release nogil;
-    algo::roll_fixed(op, values.data(), n, window, start_shift, end_shift, min_periods, ddof,
-                     static_cast<double*>(out.data()));
+    f(values.data(), columns, n, static_cast<double*>(out.data()));
   }
+  if (block) return buffer_to_numpy(std::move(out), py::dtype::of<double>(), {columns, n});
   return buffer_to_numpy(std::move(out), py::dtype::of<double>(), {n});
+}
+
+// Over fixed windows; see algo::roll_fixed. "std" is the root of "var".
+inline py::array roll_fixed(const std::string& how, const Float64Array& values, std::int64_t window,
+                            std::int64_t start_shift, std::int64_t end_shift, std::int64_t min_periods, int ddof) {
+  const bool deviation = how == "std";
+  const algo::Roll op = deviation ? algo::Roll::Var : roll_op(how);
+  return each_column(values, [=](const double* v, std::int64_t columns, std::int64_t n, double* out) {
+    algo::roll_fixed_columns(op, v, columns, n, window, start_shift, end_shift, min_periods, ddof, out);
+    if (!deviation) return;
+    turbopan::parallel_for(columns * n, 1 << 15, [&](std::int64_t lo, std::int64_t hi) {
+      std::int64_t i = lo;
+      for (; i + 2 <= hi; i += 2) {
+        using turbopan::Two;
+        const Two v = turbopan::load_two(out + i, out + i + 1, 0);
+        turbopan::store_two(without(v < Two(0.0), root(v)), out + i, out + i + 1, 0);
+      }
+      for (; i < hi; ++i) out[i] = out[i] < 0 ? 0 : std::sqrt(out[i]);
+    });
+  });
+}
+
+// See algo::bins_of.
+inline py::array bins_of(const Float64Array& values, const Float64Array& edges, bool right, bool lowest) {
+  if (values.ndim() != 1 || edges.ndim() != 1 || edges.size() < 2 || edges.size() > 129) throw py::value_error("expected up to 128 bins");
+  const std::int64_t n = values.size();
+  Buffer out = output_buffer(n, 1);
+  {
+    py::gil_scoped_release nogil;
+    algo::bins_of(values.data(), n, edges.data(), edges.size(), right, lowest, static_cast<std::int8_t*>(out.data()));
+  }
+  return buffer_to_numpy(std::move(out), py::dtype::of<std::int8_t>(), {n});
+}
+
+// See algo::correlations; values are (rows, columns).
+inline py::array correlations(const py::array_t<double>& values, bool cov, std::int64_t min_rows) {
+  if (values.ndim() != 2) throw py::value_error("expected a table");
+  const std::int64_t n = values.shape(0), k = values.shape(1);
+  if (values.strides(0) % 8 || values.strides(1) % 8) throw py::value_error("expected whole steps");
+  Buffer out = output_buffer(k * k, 8);
+  {
+    py::gil_scoped_release nogil;
+    algo::correlations(values.data(), values.strides(0) / 8, values.strides(1) / 8, n, k, cov, min_rows, static_cast<double*>(out.data()));
+  }
+  return buffer_to_numpy(std::move(out), py::dtype::of<double>(), {k, k});
+}
+
+// See algo::ewm.
+inline py::array ewm(const Float64Array& values, double com, std::int64_t min_periods, bool adjust, bool ignore_missing, bool mean) {
+  return each_column(values, [=](const double* v, std::int64_t columns, std::int64_t n, double* out) {
+    algo::ewm_columns(v, columns, n, com, min_periods, adjust, ignore_missing, mean, out);
+  });
 }
 
 // Bounds of n fixed-size windows: [i + 1 - window, i + 1) moved by the given
@@ -242,7 +296,78 @@ inline py::array place_among(const py::array& values, const py::array& bounds, b
   return buffer_to_numpy(std::move(out), py::dtype::of<std::int64_t>(), {n});
 }
 
+// (columns, 5 + shares) numbers for a block of columns, or None; see algo::describe.
+inline py::object describe(const py::array& values, const Float64Array& shares) {
+  const char kind = values.dtype().kind();
+  if (values.ndim() != 2 || shares.ndim() != 1) throw py::value_error("describe: expected a block and a row of shares");
+  if ((kind != 'f' && kind != 'i') || values.itemsize() != 8 || !values.dtype().attr("isnative").cast<bool>())
+    throw py::type_error("describe: expected float64 or int64");
+  const std::int64_t columns = values.shape(0), n = values.shape(1), asked = shares.size(), steps[] = {values.strides(0), values.strides(1)};
+  Buffer out = output_buffer(columns * (5 + asked), 8);
+  const void* data = values.data();
+  const double* q = shares.data();
+  bool ok = false;
+  {
+    py::gil_scoped_release nogil;
+    ok = algo::describe(data, kind == 'i', steps[0], steps[1], columns, n, q, asked, static_cast<double*>(out.data()));
+  }
+  if (!ok) return py::none();
+  return buffer_to_numpy(std::move(out), py::dtype::of<double>(), {columns, 5 + asked});
+}
+
+// See algo::column_total: a float, or an int for the sum or an end of whole
+// numbers. None when numpy has to do it.
+inline py::object column_total(const py::array& values, int how, std::int64_t ddof) {
+  const std::int64_t n = values.ndim() == 1 ? values.shape(0) : 0;
+  if (n == 0 || n > (1 << 15) || values.strides(0) != values.itemsize()) return py::none();
+  const auto dtype = values.dtype();
+  double out = 0;
+  switch (dtype.num()) {
+    case py::detail::npy_api::NPY_LONG_: {
+      const auto* v = static_cast<const std::int64_t*>(values.data());
+      if (!dtype.attr("isnative").cast<bool>()) return py::none();
+      if (how == 0) {
+        std::uint64_t sum = 0;
+        for (std::int64_t i = 0; i < n; ++i) sum += static_cast<std::uint64_t>(v[i]);
+        return py::int_(static_cast<std::int64_t>(sum));
+      }
+      if (how == 2) return py::int_(*std::min_element(v, v + n));
+      if (how == 3) return py::int_(*std::max_element(v, v + n));
+      std::vector<double> numbers(static_cast<std::size_t>(n));
+      std::uint64_t far = 0;
+      for (std::int64_t i = 0; i < n; ++i) {
+        far |= static_cast<std::uint64_t>(v[i] < 0 ? ~v[i] : v[i]);
+        numbers[static_cast<std::size_t>(i)] = static_cast<double>(v[i]);
+      }
+      if (far >= static_cast<std::uint64_t>((std::int64_t{1} << 53) / n)) return py::none();  // the sum may round
+      if (algo::column_total(numbers.data(), n, how, ddof, &out)) return py::float_(out);
+      return py::none();
+    }
+    case py::detail::npy_api::NPY_DOUBLE_:
+      if (!dtype.attr("isnative").cast<bool>() || !algo::column_total(static_cast<const double*>(values.data()), n, how, ddof, &out)) return py::none();
+      return py::float_(out);
+    default: return py::none();
+  }
+}
+
+// (groups, n) flags: whether a row is of a group.
+inline py::array one_hot(const Int64Array& codes, std::int64_t groups) {
+  if (codes.ndim() != 1) throw py::value_error("one_hot: expected a row of codes");
+  const std::int64_t n = codes.size();
+  require_labels(codes, n, groups, "one_hot");
+  Buffer out = output_buffer(n * groups, 1);
+  const std::int64_t* c = codes.data();
+  {
+    py::gil_scoped_release nogil;
+    algo::one_hot(c, n, groups, static_cast<std::uint8_t*>(out.data()));
+  }
+  return buffer_to_numpy(std::move(out), py::dtype::of<bool>(), {groups, n});
+}
+
 inline void bind_stats_kernels(py::module_& m) {
+  m.def("describe", &describe, py::arg("values"), py::arg("shares"));
+  m.def("column_total", &column_total, py::arg("values").noconvert(), py::arg("how"), py::arg("ddof") = 1);
+  m.def("one_hot", &one_hot, py::arg("codes"), py::arg("groups"));
   m.def("nanmedian", &reduce<algo::nanmedian>, py::arg("values"));
   m.def("nansumsq", &reduce<algo::nansumsq>, py::arg("values"));
   m.def("group_median", &group_median, py::arg("labels"), py::arg("values"), py::arg("ngroups"),
@@ -257,6 +382,10 @@ inline void bind_stats_kernels(py::module_& m) {
         py::arg("end_shift"), py::arg("min_periods"), py::arg("ddof") = 1);
   m.def("window_bounds", &window_bounds, py::arg("n"), py::arg("window"), py::arg("start_shift") = 0,
         py::arg("end_shift") = 0);
+  m.def("bins_of", &bins_of, py::arg("values"), py::arg("edges"), py::arg("right"), py::arg("lowest"));
+  m.def("correlations", &correlations, py::arg("values"), py::arg("cov"), py::arg("min_rows"));
+  m.def("ewm", &ewm, py::arg("values"), py::arg("com"), py::arg("min_periods"), py::arg("adjust"), py::arg("ignore_missing"),
+        py::arg("mean"));
   m.def("isin", &isin, py::arg("values"), py::arg("set"));
   m.def("comoments", &comoments, py::arg("columns"));
   m.def("date_field", &date_field, py::arg("values"), py::arg("field"), py::arg("ticks_per_second"));

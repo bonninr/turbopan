@@ -3,6 +3,7 @@
 #include <atomic>
 #include <bit>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 #include "grouping.h"
@@ -195,7 +196,8 @@ void count_marks(const i64* labels, i64 n, i64 ngroups, i64 values, Place&& plac
 
 template <class K>
 void nunique_impl(const i64* labels, const typename K::T* v, i64 n, i64 ngroups, KeyKind kind, i64* out) {
-  const i64 room = (2 * n + 4096) / ngroups;  // words for every group: 16 bytes a row
+  // Words for every group: 16 bytes a row, or up to 64 while the marks fit in the last cache.
+  const i64 room = (std::max(2 * n, std::min<i64>(8 * n, i64{1} << 22)) + 4096) / ngroups;
   if constexpr (K::kInteger) {
     const DenseRange range = room ? dense_range<K>(v, n, room * 64) : DenseRange{};
     if (range.ok)
@@ -266,6 +268,34 @@ bool repeated_rows(const std::vector<RowColumn>& columns, i64 n, Repeats keep, s
       });
     });
   };
+  if (columns.size() == 1 && n <= 1 << 17) {  // few whole numbers: a flag for each
+    const bool done = with_label_key(columns[0].kind, [&](auto key) {
+      using K = decltype(key);
+      if constexpr (K::kInteger) {
+        const auto* v = static_cast<const typename K::T*>(columns[0].values);
+        const DenseRange range = dense_range<K>(v, n, 4 * n + 1024);
+        if (!range.ok) return false;
+        std::vector<std::uint8_t> seen(static_cast<size_t>(range.size) + 1);
+        const auto flag = [&](i64 i) -> std::uint8_t& { return seen[static_cast<size_t>(K::missing(v[i]) ? range.size : v[i] - range.min)]; };
+        if (keep == Repeats::All) {
+          for (i64 i = 0; i < n; ++i) {
+            auto& f = flag(i);
+            f = static_cast<std::uint8_t>(f ? 2 : 1);
+          }
+          for (i64 i = 0; i < n; ++i) out[i] = flag(i) == 2;
+        } else {
+          const bool back = keep == Repeats::ButLast;
+          for (i64 k = 0; k < n; ++k) {
+            const i64 i = back ? n - 1 - k : k;
+            out[i] = std::exchange(flag(i), std::uint8_t{1});
+          }
+        }
+        return true;
+      }
+      return false;
+    });
+    if (done) return true;
+  }
   const u64 slots = std::bit_ceil(static_cast<u64>(n) / 3 * 4 + 64), mask = slots - 1;
   Buffer table_buf = make<u64>(static_cast<i64>(slots)), place_buf = make<std::uint32_t>(n);
   u64* table = as<u64>(table_buf);

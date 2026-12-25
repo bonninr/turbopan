@@ -8,10 +8,12 @@
 #include <limits>
 #include <numeric>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "calendar.h"
 #include "grouping.h"
+#include "lanes.h"
 #include "turbopan/simd.h"
 
 namespace turbopan::algo {
@@ -691,8 +693,7 @@ struct RollSum {
   void remove(double v) {
     --n;
     negative -= std::signbit(v) ? 1 : 0;
-    if (n == 0) sum = KahanSum{};
-    else sum.remove(v);
+    sum.remove(v);
   }
   double get(i64 minp, int) const {
     if (n == 0 && minp == 0) return 0;
@@ -712,34 +713,36 @@ struct RollMean : RollSum {
   }
 };
 
+// Welford's updates. Where the sum of squares falls below the rounding of what
+// it was, the window is taken anew, as pandas does it.
 struct RollVar {
   static constexpr bool kDeque = false;
   double mean = 0, ssq = 0, add_c = 0, sub_c = 0;
-  SameRun run;
   i64 n = 0;
+  bool unstable = false;
+  void check(double before) { unstable |= before * (std::numeric_limits<double>::epsilon() * 1e3) > ssq; }
   void add(double v) {
     ++n;
-    run.add(v);
-    const double before = mean - add_c, y = v - add_c, d = y - mean;
+    const double old = ssq, before = mean - add_c, y = v - add_c, d = y - mean;
     add_c = d + mean - y;
     mean += d / static_cast<double>(n);
     ssq += (v - before) * (v - mean);
+    check(old);
   }
   void remove(double v) {
     if (--n == 0) {
       mean = ssq = 0;
+      unstable = false;
       return;
     }
-    const double before = mean - sub_c, y = v - sub_c, d = y - mean;
+    const double old = ssq, before = mean - sub_c, y = v - sub_c, d = y - mean;
     sub_c = d + mean - y;
     mean -= d / static_cast<double>(n);
     ssq -= (v - before) * (v - mean);
+    check(old);
   }
   double get(i64 minp, int ddof) const {
-    if (n < minp || n <= ddof) return kNaN;
-    if (n == 1 || run.length >= n) return 0;
-    const double r = ssq / static_cast<double>(n - ddof);
-    return r < 0 ? 0 : r;
+    return n >= std::max<i64>(minp, 1) && n > ddof ? ssq / static_cast<double>(n - ddof) : kNaN;
   }
 };
 
@@ -768,12 +771,171 @@ void roll_chunk(const double* v, Bounds bounds, i64 lo, i64 hi, i64 minp, int dd
       state = State{};
       a = b = start;
     }
-    for (; b < end; ++b)
-      if (present(v[b])) state.add(v[b]);
     for (; a < start; ++a)
       if (present(v[a])) state.remove(v[a]);
+    for (; b < end; ++b)
+      if (present(v[b])) state.add(v[b]);
+    if constexpr (requires { state.unstable; }) {
+      if (state.unstable) {
+        state = State{};
+        for (i64 j = a; j < b; ++j)
+          if (present(v[j])) state.add(v[j]);
+        state.unstable = false;
+      }
+    }
     out[i] = state.get(minp, ddof);
   }
+}
+
+// ---------------------------------------------------------------------------
+// The same states for the columns of a frame, two and two: every step waits for
+// the one before, so several columns take hardly longer than one. The steps are
+// those above, bit for bit.
+// ---------------------------------------------------------------------------
+// `after` where the value counts, else `before`. Whole: every value does.
+template <bool Whole>
+TURBOPAN_INLINE Two step(Two counts, Two after, Two before) {
+  if constexpr (Whole) return after;
+  else return pick(counts, after, before);
+}
+
+template <bool Whole>
+struct SumLane {
+  // balance: values with a plus less those with a minus.
+  Two s, add_c, sub_c, prev = Two(kNaN), length, n, balance;
+  TURBOPAN_INLINE void add(Two v, Two ok) {
+    const Two y = v - add_c, t = s + y;
+    add_c = step<Whole>(ok, t - s - y, add_c);
+    s = step<Whole>(ok, t, s);
+    n = n + (ok & Two(1.0));
+    balance = balance + (ok & sign(v));
+    length = step<Whole>(ok, ((v == prev) & length) + Two(1.0), length);
+    prev = step<Whole>(ok, v, prev);
+  }
+  TURBOPAN_INLINE void remove(Two v, Two ok) {
+    const Two y = -v - sub_c, t = s + y;
+    sub_c = step<Whole>(ok, t - s - y, sub_c);
+    s = step<Whole>(ok, t, s);
+    n = n - (ok & Two(1.0));
+    balance = balance - (ok & sign(v));
+  }
+  TURBOPAN_INLINE Two get(double minp, double) const {
+    const Two r = pick(length >= n, prev * n, s);
+    const Two none = n == Two(0.0);
+    const Two short_of = minp == 0 ? Two(0.0) : (n < Two(minp)) | none;
+    return pick(short_of, Two(kNaN), minp == 0 ? without(none, r) : r);
+  }
+};
+
+template <bool Whole>
+struct MeanLane : SumLane<Whole> {
+  TURBOPAN_INLINE Two get(double minp, double) const {
+    const Two n = this->n, balance = this->balance, zero(0.0);
+    Two r = this->s / n;
+    r = without(((balance == n) & (r < zero)) | ((balance == -n) & (r > zero)), r);
+    r = pick(this->length >= n, this->prev, r);
+    return pick((n < Two(minp)) | (n == zero), Two(kNaN), r);
+  }
+};
+
+template <bool Whole>
+struct VarLane {
+  Two mean, ssq, add_c, sub_c, n, unstable;
+  TURBOPAN_INLINE Two check(Two before) const { return before * Two(std::numeric_limits<double>::epsilon() * 1e3) > ssq; }
+  TURBOPAN_INLINE void add(Two v, Two ok) {
+    n = n + (ok & Two(1.0));
+    const Two old = ssq, before = mean - add_c, y = v - add_c, d = y - mean;
+    const Two next = mean + d / n;
+    add_c = step<Whole>(ok, d + mean - y, add_c);
+    ssq = step<Whole>(ok, ssq + (v - before) * (v - next), ssq);
+    mean = step<Whole>(ok, next, mean);
+    unstable = unstable | (ok & check(old));
+  }
+  TURBOPAN_INLINE void remove(Two v, Two ok) {
+    n = n - (ok & Two(1.0));
+    const Two empty = ok & (n == Two(0.0)), goes_on = without(empty, ok);
+    const Two old = ssq, before = mean - sub_c, y = v - sub_c, d = y - mean;
+    const Two next = mean - d / n;
+    sub_c = pick(goes_on, d + mean - y, sub_c);
+    ssq = without(empty, pick(goes_on, ssq - (v - before) * (v - next), ssq));
+    mean = without(empty, pick(goes_on, next, mean));
+    unstable = without(empty, unstable | (goes_on & check(old)));
+  }
+  // The window a..b anew, for the columns where the rounding has grown.
+  void again(const double* x, const double* y, i64 a, i64 b) {
+    const int which = bits(unstable);
+    RollVar anew[2];
+    const double* from[2] = {x, y};
+    for (int k = 0; k < 2; ++k)
+      for (i64 i = a; (which >> k & 1) && i < b; ++i)
+        if (present(from[k][i])) anew[k].add(from[k][i]);
+    const auto put = [&](Two& at, double RollVar::*what) {
+      at = pick(unstable, Two::of(anew[0].*what, anew[1].*what), at);
+    };
+    put(mean, &RollVar::mean), put(ssq, &RollVar::ssq), put(add_c, &RollVar::add_c), put(sub_c, &RollVar::sub_c);
+    n = pick(unstable, Two::of(static_cast<double>(anew[0].n), static_cast<double>(anew[1].n)), n);
+    unstable = Two(0.0);
+  }
+  TURBOPAN_INLINE Two get(double minp, double ddof) const {
+    const Two enough = (n >= Two(minp > 1 ? minp : 1)) & (n > Two(ddof));
+    return pick(enough, ssq / (n - Two(ddof)), Two(kNaN));
+  }
+};
+
+template <template <bool> class Lane, bool Whole, size_t P>
+void roll_lanes(const Lanes& at, FixedBounds bounds, i64 lo, i64 hi, double minp, double ddof) {
+  using State = Lane<Whole>;
+  const Two all = Two(0.0) == Two(0.0);
+  State state[P];
+  i64 a = bounds.start(lo), b = a;
+  for (i64 i = lo; i < hi; ++i) {
+    const i64 start = bounds.start(i), end = bounds.end(i);
+    if (start >= b) {
+      for (State& s : state) s = State{};
+      a = b = start;
+    }
+    for (; a < start; ++a)
+      for (size_t p = 0; p < P; ++p) {
+        const Two v = at.load(p, a);
+        state[p].remove(v, Whole ? all : present(v));
+      }
+    for (; b < end; ++b)
+      for (size_t p = 0; p < P; ++p) {
+        const Two v = at.load(p, b);
+        state[p].add(v, Whole ? all : present(v));
+      }
+    if constexpr (requires { state[0].unstable; })
+      for (size_t p = 0; p < P; ++p)
+        if (bits(state[p].unstable)) state[p].again(at.in[2 * p], at.in[2 * p + 1], a, b);
+    for (size_t p = 0; p < P; ++p) at.store(p, i, state[p].get(minp, ddof));
+  }
+}
+
+// Whether the values lo..hi of the columns are all there and finite.
+inline bool all_present(const Lanes& at, i64 lo, i64 hi) {
+  Two bad;
+  for (size_t p = 0; p < at.pairs; ++p)
+    for (i64 i = lo; i < hi; ++i) {
+      const Two v = at.load(p, i);
+      bad = bad | (v - v != Two(0.0));
+    }
+  return !bits(bad);
+}
+
+// f(lanes, first row, last row) for the columns of a block of n rows, which are
+// cut into `chunks`; on several threads if there are `share` values for each.
+template <class F>
+void each_lanes(const double* values, i64 columns, i64 n, double* out, i64 share, i64 chunks, F&& f) {
+  const i64 threads = chunk_count(columns * n, share);
+  i64 width = kLanes;
+  while (width > 2 && (columns + width - 1) / width * chunks < threads) width /= 2;
+  parallel_for((columns + width - 1) / width * chunks, threads == 1 ? std::numeric_limits<i64>::max() : 1, [&](i64 from, i64 to) {
+    for (i64 task = from; task < to; ++task) {
+      const i64 first = task / chunks * width, chunk = task % chunks;
+      const Lanes at(values + first * n, n, out + first * n, n, std::min(width, columns - first));
+      f(at, n * chunk / chunks, n * (chunk + 1) / chunks);
+    }
+  });
 }
 
 // Monotonic queue of candidate positions.
@@ -1020,13 +1182,222 @@ void roll_fixed(Roll op, const double* values, i64 n, i64 window, i64 start_shif
   run_chunks(chunks, n, [&](int, i64 lo, i64 hi) { roll_with(op, values, bounds, lo, hi, min_periods, ddof, out); });
 }
 
+void roll_fixed_columns(Roll op, const double* values, i64 columns, i64 n, i64 window, i64 start_shift, i64 end_shift,
+                        i64 min_periods, int ddof, double* out) {
+  if (n <= 0 || columns <= 0) return;
+  const i64 share = op == Roll::Var ? 1 << 13 : 1 << 14;
+  if (columns == 1 || op == Roll::Min || op == Roll::Max) {
+    const auto run = [&](i64 lo, i64 hi) {
+      for (i64 c = lo; c < hi; ++c) roll_fixed(op, values + c * n, n, window, start_shift, end_shift, min_periods, ddof, out + c * n);
+    };
+    // A few long columns: the threads share the rows of each.
+    if (columns < 8 && n >= i64{1} << 16) run(0, columns);
+    else parallel_for(columns, std::max<i64>(1, share / 2 / n), run);
+    return;
+  }
+  const FixedBounds bounds{n, 1 - window + start_shift, 1 + end_shift};
+  const int chunks = bounds.b - bounds.a > n / 64 ? 1 : chunk_count(n, 1 << 13);  // as in roll_fixed
+  each_lanes(values, columns, n, out, share, chunks, [&](const Lanes& at, i64 lo, i64 hi) {
+    const bool whole = all_present(at, std::min(bounds.start(lo), lo), std::max(bounds.end(hi - 1), hi));
+    with_pairs(at.pairs, [&](auto pairs) {
+      constexpr size_t P = decltype(pairs)::value;
+      const auto minp = static_cast<double>(min_periods), dof = static_cast<double>(ddof);
+      const auto go = [&]<template <bool> class Lane>() {
+        if (whole) roll_lanes<Lane, true, P>(at, bounds, lo, hi, minp, dof);
+        else roll_lanes<Lane, false, P>(at, bounds, lo, hi, minp, dof);
+      };
+      if (op == Roll::Sum) go.template operator()<SumLane>();
+      else if (op == Roll::Mean) go.template operator()<MeanLane>();
+      else go.template operator()<VarLane>();
+    });
+  });
+}
+
+void bins_of(const double* v, i64 n, const double* edges, i64 m, bool right, bool lowest, std::int8_t* out) {
+  parallel_for(n, 1 << 15, [&](i64 lo, i64 hi) {
+    constexpr i64 kPart = 256;
+    alignas(16) double below[kPart];  // how many edges lie below each value
+    for (i64 i = lo; i < hi; i += kPart) {
+      const double* x = v + i;
+      const i64 count = std::min(kPart, hi - i);
+      std::fill(below, below + count, 0.0);
+      const auto pass = [&](double edge, bool with) {
+        const Two e(edge), one(1.0);
+        i64 k = 0;
+        for (; k + 2 <= count; k += 2) {
+          const Two y = load_two(x + k, x + k + 1, 0), b = load_two(below + k, below + k + 1, 0);
+          store_two(b + ((with ? y >= e : y > e) & one), below + k, below + k + 1, 0);
+        }
+        for (; k < count; ++k) below[k] += (with ? x[k] >= edge : x[k] > edge) ? 1 : 0;
+      };
+      for (i64 j = 0; j < m; ++j) pass(edges[j], !right || (lowest && j == 0));
+      for (i64 k = 0; k < count; ++k) {
+        const auto b = static_cast<i64>(below[k]);
+                out[i + k] = static_cast<std::int8_t>(b == m ? -1 : b - 1);
+      }
+    }
+  });
+}
+
+namespace {
+
+// Welford's moments of the pairs first..last of columns, row by row. Pair p is
+// columns (x[p], y[p]). As long as no row has lost only some of its values, the
+// pairs share the moments of the columns; from then on each has its own.
+void correlate(const double* v, i64 row_step, i64 column_step, i64 n, i64 k, const std::vector<i64>& x, const std::vector<i64>& y, i64 first,
+               i64 last, bool cov, i64 min_rows, double* result) {
+  const auto pairs = static_cast<size_t>(last - first), columns = static_cast<size_t>(k);
+  std::vector<double> held(8 * columns + 10 * pairs);
+  double* at = held.data();
+  const auto take = [&](size_t size) { return std::exchange(at, at + size); };
+  double *row = take(columns), *mean = take(columns), *square = take(columns), *away = take(columns), *rest = take(columns);
+  double* both = take(pairs);
+  double count = 0;
+  i64 i = 0;
+  for (; i < n; ++i) {
+    i64 there = 0;
+    for (i64 c = 0; c < k; ++c) {
+      row[c] = v[i * row_step + c * column_step];
+      there += present(row[c]);
+    }
+    if (!there) continue;
+    if (there < k) break;
+    count += 1;
+    const double share = 1. / count;
+    for (i64 c = 0; c < k; ++c) {
+      away[c] = row[c] - mean[c];
+      mean[c] += share * away[c];
+      rest[c] = row[c] - mean[c];
+      square[c] += rest[c] * away[c];
+    }
+    for (size_t p = 0; p < pairs; ++p) both[p] += rest[x[static_cast<size_t>(first) + p]] * away[y[static_cast<size_t>(first) + p]];
+  }
+  double *counts = take(pairs), *mean_x = take(pairs), *mean_y = take(pairs), *square_x = take(pairs), *square_y = take(pairs);
+  double *vx = take(pairs), *vy = take(pairs), *here = take(pairs);
+  for (size_t p = 0; p < pairs; ++p) {
+    const i64 a = x[static_cast<size_t>(first) + p], b = y[static_cast<size_t>(first) + p];
+    counts[p] = count, mean_x[p] = mean[a], mean_y[p] = mean[b], square_x[p] = square[a], square_y[p] = square[b];
+  }
+  for (; i < n; ++i) {
+    for (i64 c = 0; c < k; ++c) {
+      const double value = v[i * row_step + c * column_step];
+      row[c] = value;
+      away[c] = present(value) ? 1 : 0;
+    }
+    for (size_t p = 0; p < pairs; ++p) {
+      const i64 a = x[static_cast<size_t>(first) + p], b = y[static_cast<size_t>(first) + p];
+      vx[p] = row[a], vy[p] = row[b], here[p] = away[a] * away[b];
+    }
+    for (size_t p = 0; p < pairs; ++p) {
+      const bool ok = here[p] > 0;
+      const double c = counts[p] + here[p], share = 1. / c;
+      const double dx = vx[p] - mean_x[p], dy = vy[p] - mean_y[p];
+      const double mx = mean_x[p] + share * dx, my = mean_y[p] + share * dy;
+      const double sx = square_x[p] + (vx[p] - mx) * dx, sy = square_y[p] + (vy[p] - my) * dy, s = both[p] + (vx[p] - mx) * dy;
+      counts[p] = c;
+      mean_x[p] = ok ? mx : mean_x[p];
+      mean_y[p] = ok ? my : mean_y[p];
+      square_x[p] = ok ? sx : square_x[p];
+      square_y[p] = ok ? sy : square_y[p];
+      both[p] = ok ? s : both[p];
+    }
+  }
+  for (size_t p = 0; p < pairs; ++p) {
+    const i64 a = x[static_cast<size_t>(first) + p], b = y[static_cast<size_t>(first) + p];
+    double r = kNaN;
+    if (counts[p] >= static_cast<double>(min_rows)) {
+      const double by = cov ? counts[p] - 1 : std::sqrt(square_x[p] * square_y[p]);
+      if (by != 0) {
+        r = both[p] / by;
+        if (!cov) r = r > 1 ? 1 : r < -1 ? -1 : r;
+      }
+    }
+    result[a * k + b] = result[b * k + a] = r;
+  }
+}
+
+}  // namespace
+
+void correlations(const double* v, i64 row_step, i64 column_step, i64 n, i64 k, bool cov, i64 min_rows, double* out) {
+  std::vector<i64> x, y;
+  for (i64 a = 0; a < k; ++a)
+    for (i64 b = 0; b <= a; ++b) x.push_back(a), y.push_back(b);
+  const auto pairs = static_cast<i64>(x.size());
+  parallel_for(pairs, std::max<i64>(8, (1 << 16) / std::max<i64>(n, 1)), [&](i64 lo, i64 hi) {
+    correlate(v, row_step, column_step, n, k, x, y, lo, hi, cov, min_rows, out);
+  });
+}
+
+void ewm(const double* v, i64 n, double com, i64 min_periods, bool adjust, bool ignore_missing, bool mean, double* out) {
+  if (n <= 0) return;
+  const double alpha = 1 / (1 + com), keep = 1 - alpha, fresh = adjust ? 1 : alpha;
+  double held = present(v[0]) ? v[0] : kNaN, weight = 1;
+  i64 seen = held == held ? 1 : 0;
+  out[0] = seen >= min_periods ? held : kNaN;
+  for (i64 i = 1; i < n; ++i) {
+    const double x = v[i];
+    const bool here = present(x);
+    seen += here;
+    if (held == held) {
+      if (here || !ignore_missing) {
+        if (mean) weight *= keep;
+        else held = keep * held;
+        if (here && mean) {
+          if (held != x) held = (weight * held + fresh * x) / (weight + fresh);
+          weight = adjust ? weight + fresh : 1;
+        } else if (here) {
+          held += x;
+        }
+      }
+    } else if (here) {
+      held = x;
+    }
+    out[i] = seen >= min_periods ? held : kNaN;
+  }
+}
+
+void ewm_columns(const double* values, i64 columns, i64 n, double com, i64 min_periods, bool adjust, bool ignore_missing, bool mean,
+                 double* out) {
+  if (n <= 0 || columns <= 0) return;
+  if (columns == 1) {
+    ewm(values, n, com, min_periods, adjust, ignore_missing, mean, out);
+    return;
+  }
+  const double alpha = 1 / (1 + com), retain = 1 - alpha;
+  const Two keep(retain), fresh(adjust ? 1 : alpha), one(1.0), nan(kNaN), least(static_cast<double>(min_periods));
+  each_lanes(values, columns, n, out, 1 << 13, 1, [&](const Lanes& at, i64, i64) {
+    with_pairs(at.pairs, [&](auto pairs) {
+      constexpr size_t P = decltype(pairs)::value;
+      Two held[P], weight[P], seen[P];
+      for (size_t p = 0; p < P; ++p) held[p] = nan, weight[p] = one;
+      for (i64 i = 0; i < n; ++i)
+        for (size_t p = 0; p < P; ++p) {
+          const Two x = at.load(p, i), h = held[p], w = weight[p];
+          const Two here = present(x), begun = h == h, both = begun & here, moves = ignore_missing ? both : begun;
+          seen[p] = seen[p] + (here & one);
+          Two next;
+          if (mean) {
+            const Two less = pick(moves, w * keep, w), total = less + fresh;
+            next = pick(both & (h != x), (less * h + fresh * x) / total, h);
+            weight[p] = pick(both, adjust ? total : one, less);
+          } else {
+            const Two less = pick(moves, keep * h, h);
+            next = pick(both, less + x, less);
+          }
+          held[p] = pick(without(begun, here), x, next);
+          at.store(p, i, pick(seen[p] >= least, held[p], nan));
+        }
+    });
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Values by their place in the order
 // ---------------------------------------------------------------------------
 namespace {
 
 // Bounds that almost surely enclose each place come from a sample; one pass
-// then counts the values below them and keeps those inside.
+// then counts the values below them and on them and keeps those inside.
 template <class T>
 void order_statistics_impl(const T* v, i64 n, const std::vector<i64>& at, T* out) {
   if (at.empty()) return;
@@ -1035,19 +1406,19 @@ void order_statistics_impl(const T* v, i64 n, const std::vector<i64>& at, T* out
     size_t first, last;  // of the places in it
   };
   std::vector<Band> bands;
-  constexpr i64 kSample = 8192;
-  if (n >= 8 * kSample) {
-    std::vector<T> sample(static_cast<size_t>(kSample));
-    for (i64 i = 0; i < kSample; ++i) sample[static_cast<size_t>(i)] = v[n / kSample * i + n / kSample / 2];
+  const i64 taken = std::clamp<i64>(n / 64, 1024, 8192);
+  if (n >= 32 * taken) {
+    std::vector<T> sample(static_cast<size_t>(taken));
+    for (i64 i = 0; i < taken; ++i) sample[static_cast<size_t>(i)] = v[n / taken * i + n / taken / 2];
     std::sort(sample.begin(), sample.end());
-    const double share = static_cast<double>(kSample) / static_cast<double>(n);
+    const double share = static_cast<double>(taken) / static_cast<double>(n);
     for (size_t k = 0; k < at.size(); ++k) {
       const double place = static_cast<double>(at[k]) * share;
-      const double spread = 6 * std::sqrt(std::max(place * (1 - place / static_cast<double>(kSample)), 1.0)) + 4;
+      const double spread = 6 * std::sqrt(std::max(place * (1 - place / static_cast<double>(taken)), 1.0)) + 4;
       const i64 a = static_cast<i64>(place - spread), b = static_cast<i64>(place + spread);
       constexpr T kLow = std::numeric_limits<T>::has_infinity ? -std::numeric_limits<T>::infinity() : std::numeric_limits<T>::lowest();
       constexpr T kHigh = std::numeric_limits<T>::has_infinity ? std::numeric_limits<T>::infinity() : std::numeric_limits<T>::max();
-      const Band band{a < 0 ? kLow : sample[static_cast<size_t>(a)], b >= kSample ? kHigh : sample[static_cast<size_t>(b)], k, k + 1};
+      const Band band{a < 0 ? kLow : sample[static_cast<size_t>(a)], b >= taken ? kHigh : sample[static_cast<size_t>(b)], k, k + 1};
       if (!bands.empty() && band.lo <= bands.back().hi) bands.back().hi = band.hi, bands.back().last = k + 1;
       else bands.push_back(band);
     }
@@ -1065,7 +1436,10 @@ void order_statistics_impl(const T* v, i64 n, const std::vector<i64>& at, T* out
   const int chunks = chunk_count(n);
   const size_t count = bands.size();
   std::vector<std::vector<T>> inside(static_cast<size_t>(chunks) * count);
-  std::vector<i64> below(static_cast<size_t>(chunks) * count, 0);
+  struct Count {
+    i64 below = 0, low = 0, high = 0;  // values below the band and on its bounds
+  };
+  std::vector<Count> counts(static_cast<size_t>(chunks) * count);
   run_chunks(chunks, n, [&](int t, i64 lo, i64 hi) {
     constexpr i64 kStep = 1024;
     T kept[kStep + 1];
@@ -1073,14 +1447,17 @@ void order_statistics_impl(const T* v, i64 n, const std::vector<i64>& at, T* out
       const i64 m = std::min(kStep, hi - i);
       for (size_t b = 0; b < count; ++b) {
         const T low = bands[b].lo, high = bands[b].hi;
-        i64 under = 0, w = 0;
+        i64 under = 0, on_low = 0, on_high = 0, w = 0;
         for (i64 j = 0; j < m; ++j) under += v[i + j] < low ? 1 : 0;
+        for (i64 j = 0; j < m; ++j) on_low += v[i + j] == low ? 1 : 0;
+        for (i64 j = 0; j < m; ++j) on_high += v[i + j] == high ? 1 : 0;
+        const size_t slot = static_cast<size_t>(t) * count + b;
+        counts[slot].below += under, counts[slot].low += on_low, counts[slot].high += on_high;
+        if (under + on_low == m) continue;
         for (i64 j = 0; j < m; ++j) {
           kept[w] = v[i + j];
-          w += (v[i + j] >= low) & (v[i + j] <= high) ? 1 : 0;
+          w += (v[i + j] > low) & (v[i + j] < high) ? 1 : 0;
         }
-        const size_t slot = static_cast<size_t>(t) * count + b;
-        below[slot] += under;
         inside[slot].insert(inside[slot].end(), kept, kept + w);
       }
     }
@@ -1088,16 +1465,22 @@ void order_statistics_impl(const T* v, i64 n, const std::vector<i64>& at, T* out
   parallel_run(static_cast<int>(count), [&](int b) {
     const Band& band = bands[static_cast<size_t>(b)];
     std::vector<T> all;
-    i64 under = 0;
+    Count sum;
     for (size_t t = 0; t < static_cast<size_t>(chunks); ++t) {
       const auto& part = inside[t * count + static_cast<size_t>(b)];
-      under += below[t * count + static_cast<size_t>(b)];
+      const Count& mine = counts[t * count + static_cast<size_t>(b)];
+      sum.below += mine.below, sum.low += mine.low, sum.high += band.lo < band.hi ? mine.high : 0;
       all.insert(all.end(), part.begin(), part.end());
     }
-    if (at[band.first] < under || at[band.last - 1] >= under + static_cast<i64>(all.size())) return whole(band.first, band.last);
+    const i64 low_end = sum.below + sum.low, high_start = low_end + static_cast<i64>(all.size());
+    if (at[band.first] < sum.below || at[band.last - 1] >= high_start + sum.high) return whole(band.first, band.last);
     i64 from = 0;
     for (size_t k = band.first; k < band.last; ++k) {
-      const i64 place = at[k] - under;
+      if (at[k] < low_end || at[k] >= high_start) {
+        out[k] = at[k] < low_end ? band.lo : band.hi;
+        continue;
+      }
+      const i64 place = at[k] - low_end;
       std::nth_element(all.begin() + from, all.begin() + place, all.end());
       out[k] = all[static_cast<size_t>(place)];
       from = place;
@@ -1150,6 +1533,240 @@ void place_among(const double* v, i64 n, const double* bounds, i64 count, bool r
 }
 void place_among(const i64* v, i64 n, const i64* bounds, i64 count, bool right, i64* out) {
   place_among_impl(v, n, bounds, count, right, out);
+}
+
+// ---------------------------------------------------------------------------
+// A column in a few numbers
+// ---------------------------------------------------------------------------
+namespace {
+
+// The sum of get(0) .. get(n - 1) with the rounding of numpy: halves down to
+// 128 numbers, which are added in eight lanes.
+template <class Get>
+double sum_in_halves(i64 n, const Get& get, i64 from = 0) {
+  if (n < 8) {
+    double sum = 0;
+    for (i64 i = 0; i < n; ++i) sum += get(from + i);
+    return sum;
+  }
+  if (n <= 128) {
+    double lane[8];
+    for (int k = 0; k < 8; ++k) lane[k] = get(from + k);
+    i64 i = 8;
+    for (; i < n - n % 8; i += 8)
+      for (int k = 0; k < 8; ++k) lane[k] += get(from + i + k);
+    double sum = ((lane[0] + lane[1]) + (lane[2] + lane[3])) + ((lane[4] + lane[5]) + (lane[6] + lane[7]));
+    for (; i < n; ++i) sum += get(from + i);
+    return sum;
+  }
+  i64 half = n / 2;
+  half -= half % 8;
+  return sum_in_halves(half, get, from) + sum_in_halves(n - half, get, from + half);
+}
+
+struct Piece {
+  i64 count = 0;
+  double sum = 0, low = std::numeric_limits<double>::infinity(), high = -std::numeric_limits<double>::infinity();
+  bool negative_zero = false;
+};
+
+// Whether numpy's result for a + (b - a) * t is kept: it goes from the nearer end.
+double between(double a, double b, double t) { return t >= 0.5 ? b - (b - a) * (1 - t) : a + (b - a) * t; }
+
+constexpr i64 kPiece = 1 << 15;
+
+// v: n numbers, NaN where one is missing. out: count, mean, deviation, least,
+// the quantiles, most.
+bool describe_numbers(const double* v, i64 n, const double* shares, i64 asked, double* out) {
+  const i64 pieces = (n + kPiece - 1) / kPiece;
+  std::vector<Piece> found(static_cast<size_t>(pieces));
+  const int chunks = chunk_count(n);
+  const auto each_piece = [&](auto&& f) {
+    run_chunks(chunks, pieces, [&](int, i64 lo, i64 hi) {
+      for (i64 k = lo; k < hi; ++k) f(k, v + k * kPiece, std::min(kPiece, n - k * kPiece));
+    });
+  };
+  each_piece([&](i64 k, const double* x, i64 m) {
+    Piece mine;
+    i64 zeros = 0;
+    for (i64 i = 0; i < m; ++i) {
+      mine.count += x[i] == x[i];
+      mine.low = x[i] < mine.low ? x[i] : mine.low;
+      mine.high = x[i] > mine.high ? x[i] : mine.high;
+      zeros += std::bit_cast<u64>(x[i]) == kSign;
+    }
+    mine.negative_zero = zeros > 0;
+    mine.sum = sum_in_halves(m, [x](i64 i) { return x[i] == x[i] ? x[i] : 0.0; });
+    found[static_cast<size_t>(k)] = mine;
+  });
+  Piece all = found[0];
+  for (i64 k = 1; k < pieces; ++k) {
+    const Piece& p = found[static_cast<size_t>(k)];
+    all.count += p.count, all.sum += p.sum;
+    all.low = std::min(all.low, p.low), all.high = std::max(all.high, p.high);
+    all.negative_zero |= p.negative_zero;
+  }
+  constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+  out[0] = static_cast<double>(all.count);
+  if (!all.count) {
+    std::fill(out + 1, out + 5 + asked, kNaN);
+    return true;
+  }
+  if (all.negative_zero && (all.low == 0 || all.high == 0)) return false;
+  const double mean = all.sum / static_cast<double>(all.count);
+  std::vector<double> squares(static_cast<size_t>(pieces));
+  each_piece([&](i64 k, const double* x, i64 m) {
+    squares[static_cast<size_t>(k)] = sum_in_halves(m, [x, mean](i64 i) {
+      const double away = mean - x[i];
+      return x[i] == x[i] ? away * away : 0.0;
+    });
+  });
+  double square = 0;
+  for (const double s : squares) square += s;
+  if (!std::isfinite(square)) return false;
+  out[1] = mean;
+  out[2] = all.count > 1 ? std::sqrt(square / static_cast<double>(all.count - 1)) : kNaN;
+  out[3] = all.low;
+  out[4 + asked] = all.high;
+  if (!asked) return true;
+
+  Buffer held;
+  if (all.count < n) {
+    held = make<double>(all.count + 1);
+    std::vector<i64> start(static_cast<size_t>(pieces));
+    for (i64 k = 1; k < pieces; ++k) start[static_cast<size_t>(k)] = start[static_cast<size_t>(k - 1)] + found[static_cast<size_t>(k - 1)].count;
+    each_piece([&](i64 k, const double* x, i64 m) {
+      double* to = as<double>(held) + start[static_cast<size_t>(k)];
+      double* const end = to + found[static_cast<size_t>(k)].count;
+      for (i64 i = 0; to < end; ++i) {
+        *to = x[i];
+        to += x[i] == x[i];
+      }
+      static_cast<void>(m);
+    });
+    v = as<double>(held);
+  }
+  const double last = static_cast<double>(all.count - 1);
+  std::vector<i64> at;
+  for (i64 j = 0; j < asked; ++j) {
+    const double place = last * shares[j];
+    if (!(place >= 0 && place <= last)) return false;
+    const i64 low = static_cast<i64>(place);
+    at.push_back(low);
+    if (low + 1 < all.count) at.push_back(low + 1);
+  }
+  std::sort(at.begin(), at.end());
+  at.erase(std::unique(at.begin(), at.end()), at.end());
+  std::vector<double> values(at.size());
+  order_statistics(v, all.count, at, values.data());
+  for (i64 j = 0; j < asked; ++j) {
+    const double place = last * shares[j];
+    const i64 low = static_cast<i64>(place);
+    const size_t k = static_cast<size_t>(std::lower_bound(at.begin(), at.end(), low) - at.begin());
+    const double a = values[k], b = low + 1 < all.count ? values[k + 1] : a;
+    if (all.negative_zero && (a == 0 || b == 0)) return false;
+    out[4 + j] = between(a, b, place - static_cast<double>(low));
+    if (!std::isfinite(out[4 + j])) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+bool describe(const void* values, bool whole, i64 column_step, i64 step, i64 columns, i64 n, const double* shares, i64 asked, double* out) {
+  if (n <= 0) return false;
+  std::atomic<bool> good{true};
+  const auto one = [&](i64 c) {
+    const char* at = static_cast<const char*>(values) + c * column_step;
+    double* to = out + c * (5 + asked);
+    const bool ready = !whole && step == 8;
+    Buffer held;
+    if (!ready) held = make<double>(n);
+    if (whole) {
+      const i64 most = static_cast<i64>(1) << 53;
+      std::atomic<u64> far{0};
+      run_chunks(chunk_count(n), n, [&](int, i64 lo, i64 hi) {
+        u64 mine = 0;
+        double* d = as<double>(held);
+        for (i64 i = lo; i < hi; ++i) {
+          const i64 x = *reinterpret_cast<const i64*>(at + i * step);
+          mine |= static_cast<u64>(x < 0 ? ~x : x);
+          d[i] = static_cast<double>(x);
+        }
+        far |= mine;
+      });
+      if (far >= static_cast<u64>(most / n)) return false;  // the sum may round
+    } else if (!ready) {
+      run_chunks(chunk_count(n), n, [&](int, i64 lo, i64 hi) {
+        for (i64 i = lo; i < hi; ++i) as<double>(held)[i] = *reinterpret_cast<const double*>(at + i * step);
+      });
+    }
+    return describe_numbers(ready ? reinterpret_cast<const double*>(at) : as<double>(held), n, shares, asked, to);
+  };
+  if (n <= kPiece || columns >= 4) {  // a call within a task runs on its thread alone
+    parallel_for(columns, std::max<i64>(1, 2 * kPiece / n), [&](i64 lo, i64 hi) {
+      for (i64 c = lo; c < hi; ++c)
+        if (!one(c)) good = false;
+    });
+  } else {
+    for (i64 c = 0; c < columns && good; ++c)
+      if (!one(c)) good = false;
+  }
+  return good;
+}
+
+bool column_total(const double* v, i64 n, int how, i64 ddof, double* out) {
+  if (n <= 0 || n > kPiece) return false;
+  Piece all;
+  i64 zeros = 0;
+  if (how == 2 || how == 3) {
+    for (i64 i = 0; i < n; ++i) {
+      all.count += v[i] == v[i];
+      all.low = v[i] < all.low ? v[i] : all.low;
+      all.high = v[i] > all.high ? v[i] : all.high;
+      zeros += std::bit_cast<u64>(v[i]) == kSign;
+    }
+    *out = how == 2 ? all.low : all.high;
+    return all.count > 0 && !(zeros > 0 && *out == 0);
+  }
+  for (i64 i = 0; i < n; ++i) all.count += v[i] == v[i];
+  const bool whole = all.count == n;
+  all.sum = whole ? sum_in_halves(n, [v](i64 i) { return v[i]; }) : sum_in_halves(n, [v](i64 i) { return v[i] == v[i] ? v[i] : 0.0; });
+  if (!all.count || !std::isfinite(all.sum) || (how <= 1 && all.sum == 0)) return false;
+  *out = how == 0 ? all.sum : all.sum / static_cast<double>(all.count);
+  if (how != 4) return true;
+  if (all.count <= ddof) return false;
+  const double mean = *out;
+  const auto square = [v, mean](i64 i) {
+    const double away = mean - v[i];
+    return away * away;
+  };
+  const double squares = whole ? sum_in_halves(n, square) : sum_in_halves(n, [&](i64 i) { return v[i] == v[i] ? square(i) : 0.0; });
+  *out = squares / static_cast<double>(all.count - ddof);
+  return std::isfinite(squares);
+}
+
+void one_hot(const i64* codes, i64 n, i64 groups, std::uint8_t* out) {
+  const bool narrow = groups < 255;
+  run_chunks(chunk_count(narrow ? n * (1 + groups / 8) : n + n * groups / 64), n, [&](int, i64 lo, i64 hi) {
+    if (!narrow) {
+      for (i64 g = 0; g < groups; ++g) std::memset(out + g * n + lo, 0, static_cast<size_t>(hi - lo));
+      for (i64 i = lo; i < hi; ++i)
+        if (codes[i] >= 0) out[codes[i] * n + i] = 1;
+      return;
+    }
+    constexpr i64 kStep = 4096;
+    std::uint8_t small[kStep];
+    for (i64 at = lo; at < hi; at += kStep) {
+      const i64 m = std::min(kStep, hi - at);
+      for (i64 i = 0; i < m; ++i) small[i] = static_cast<std::uint8_t>(codes[at + i]);  // -1 is 255
+      for (i64 g = 0; g < groups; ++g) {
+        const auto want = static_cast<std::uint8_t>(g);
+        std::uint8_t* to = out + g * n + at;
+        for (i64 i = 0; i < m; ++i) to[i] = small[i] == want;
+      }
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------

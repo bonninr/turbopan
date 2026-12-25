@@ -8,6 +8,7 @@
 
 #include "cells.h"
 #include "clusters.h"
+#include "lanes.h"
 
 namespace turbopan::algo {
 
@@ -51,7 +52,22 @@ class LabelledRows {
   template <class Cell, class V, class Emit>
   bool aggregate(const V* values, Emit&& emit) const {
     if (!ok_) return false;
-    return clustered_ ? by_range<Cell>(values, emit) : by_table<Cell>(values, emit);
+    if (clustered_) return by_range<Cell>(values, emit);
+    return by_table<Cell, 1>([values](Cell* cell, i64 i) { feed(*cell, values[i]); }, [&](i64 g, const Cell* cell) { emit(g, *cell); });
+  }
+
+  // The same for several columns at once: emit(group, pair, cell of the pair).
+  // Only where `one_table`.
+  bool one_table() const { return ok_ && !clustered_; }
+  template <class Cell, size_t P, class Emit>
+  bool aggregate(const Lanes& at, Emit&& emit) const {
+    return by_table<Cell, P>(
+        [&at](Cell* cells, i64 i) {
+          for (size_t p = 0; p < P; ++p) cells[p].add(at.load(p, i));
+        },
+        [&](i64 g, const Cell* cells) {
+          for (size_t p = 0; p < P; ++p) emit(g, p, cells[p]);
+        });
   }
 
  private:
@@ -59,14 +75,15 @@ class LabelledRows {
   static constexpr int kLocalBits = 16;
   static constexpr i64 kOneTable = i64{1} << 15;  // groups whose cells one core can keep near
 
-  // One table per chunk of the rows, merged in row order.
-  template <class Cell, class V, class Emit>
-  bool by_table(const V* values, Emit&& emit) const {
+  // One table per chunk of the rows, merged in row order; P cells for a group.
+  // feed(cells of the row's group, row), emit(group, its cells).
+  template <class Cell, size_t P, class Feed, class Emit>
+  bool by_table(Feed&& feed, Emit&& emit) const {
     const int chunks = chunk_count(n_, std::max(kGrain, 4 * ngroups_));
     std::vector<std::vector<Cell>> tables(static_cast<size_t>(chunks));
     std::atomic<bool> outside{false};
     run_chunks(chunks, n_, [&](int t, i64 lo, i64 hi) {
-      std::vector<Cell> table(static_cast<size_t>(ngroups_));
+      std::vector<Cell> table(static_cast<size_t>(ngroups_) * P);
       Cell* cells = table.data();
       constexpr i64 kStep = 1024;
       for (; lo < hi; lo += kStep) {
@@ -75,15 +92,16 @@ class LabelledRows {
         for (i64 i = lo; i < end; ++i) over |= ngroups_ - 1 - labels_[i];
         if (over < 0) return outside.store(true, std::memory_order_relaxed);
         for (i64 i = lo; i < end; ++i)
-          if (labels_[i] >= 0) feed(cells[labels_[i]], values[i]);
+          if (labels_[i] >= 0) feed(cells + static_cast<size_t>(labels_[i]) * P, i);
       }
       tables[static_cast<size_t>(t)] = std::move(table);
     });
     if (outside.load()) return false;
     run_chunks(chunk_count(ngroups_), ngroups_, [&](int, i64 lo, i64 hi) {
       for (i64 g = lo; g < hi; ++g) {
-        Cell& total = tables[0][static_cast<size_t>(g)];
-        for (size_t t = 1; t < tables.size(); ++t) total.merge(tables[t][static_cast<size_t>(g)]);
+        Cell* total = tables[0].data() + static_cast<size_t>(g) * P;
+        for (size_t t = 1; t < tables.size(); ++t)
+          for (size_t p = 0; p < P; ++p) total[p].merge(tables[t][static_cast<size_t>(g) * P + p]);
         emit(g, total);
       }
     });
@@ -141,6 +159,32 @@ bool group_edge(const LabelledRows& rows, const V* values, V* out, i64* counts) 
   return true;
 }
 
+// Sums, means and variances of float64 columns, several at once.
+bool aggregate_lanes(Agg op, const LabelledRows& rows, const Lanes& at, i64 min_count, int ddof, i64* counts) {
+  bool ok = false;
+  with_pairs(at.pairs, [&](auto pairs) {
+    constexpr size_t P = decltype(pairs)::value;
+    const auto put = [&](i64 g, size_t p, Two n, Two result) {
+      at.store(p, g, result);
+      // the last column may stand for both of its pair
+      counts[(at.out[2 * p] - at.out[0]) + g] = static_cast<i64>(n.first());
+      counts[(at.out[2 * p + 1] - at.out[0]) + g] = static_cast<i64>(n.second());
+    };
+    const Two nan(kNaN), least(static_cast<double>(min_count)), zero(0.0), free(static_cast<double>(ddof));
+    if (op == Agg::Sum) {
+      ok = rows.aggregate<SumTwo, P>(at, [&](i64 g, size_t p, const SumTwo& c) { put(g, p, c.n, pick(c.n >= least, c.s, nan)); });
+    } else if (op == Agg::Mean) {
+      ok = rows.aggregate<SumTwo, P>(at, [&](i64 g, size_t p, const SumTwo& c) { put(g, p, c.n, pick(c.n > zero, c.s / c.n, nan)); });
+    } else {
+      ok = rows.aggregate<VarTwo, P>(at, [&](i64 g, size_t p, const VarTwo& c) {
+        const Two var = pick(c.n > free, c.m2 / (c.n - free), nan);
+        put(g, p, c.n, op == Agg::Std ? root(var) : var);
+      });
+    }
+  });
+  return ok;
+}
+
 template <class V>
 bool aggregate_column(Agg op, const LabelledRows& rows, const V* values, i64 min_count, int ddof, void* out,
                       i64* counts) {
@@ -192,6 +236,13 @@ bool group_agg(Agg op, const i64* labels, i64 n, i64 ngroups, const void* values
                i64 min_count, int ddof, void* out, i64* counts) {
   if (ngroups <= 0) return std::all_of(labels, labels + n, [](i64 g) { return g < 0; });
   const LabelledRows rows(labels, n, ngroups);
+  if (is_float && cols > 1 && rows.one_table() && (op == Agg::Sum || op == Agg::Mean || op == Agg::Var || op == Agg::Std)) {
+    for (i64 c = 0; c < cols; c += kLanes) {
+      const Lanes at(static_cast<const double*>(values) + c * n, n, static_cast<double*>(out) + c * ngroups, ngroups, std::min(kLanes, cols - c));
+      if (!aggregate_lanes(op, rows, at, min_count, ddof, counts + c * ngroups)) return false;
+    }
+    return true;
+  }
   for (i64 c = 0; c < cols; ++c) {
     void* o = static_cast<i64*>(out) + c * ngroups;
     i64* k = counts + c * ngroups;

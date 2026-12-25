@@ -1958,7 +1958,8 @@ def _na_accum_func(values, accum_func, *, skipna):
     op = _ACCUMULATE.get(accum_func)
     if op is None or values.ndim not in (1, 2) or not values.flags.forc:
         return NotImplemented
-    return kernels.accumulate(values, op)
+    result = kernels.accumulate(values, op)
+    return NotImplemented if result is None else result  # numpy warns
 
 
 def _nanmedian(values, *, axis=None, skipna=True, mask=None):

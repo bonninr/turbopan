@@ -16,8 +16,10 @@
 #include <type_traits>
 #include <vector>
 
+#include "turbopan/copy.h"
 #include "turbopan/parallel.h"
 #include "turbopan/simd.h"
+#include "turbopan/two.h"
 #include "numpy_kernels.h"
 
 #if defined(_M_X64) || defined(__x86_64__)
@@ -31,7 +33,7 @@ namespace turbopan_py {
 
 namespace detail_array {
 
-constexpr std::int64_t kGrainBytes = 1 << 16;
+constexpr std::int64_t kGrainBytes = 1 << 18;
 
 inline bool contiguous(const py::array& a) {
   return (a.flags() & py::array::c_style) || (a.flags() & py::array::f_style);
@@ -48,7 +50,7 @@ inline py::array like(const py::array& a, Buffer&& buf, const py::dtype* dtype =
 
 // Copies n bytes in parallel pieces.
 inline void copy_bytes(char* dst, const char* src, std::int64_t n) {
-  turbopan::parallel_for(n, kGrainBytes, [&](std::int64_t lo, std::int64_t hi) { std::memcpy(dst + lo, src + lo, hi - lo); });
+  turbopan::parallel_for(n, kGrainBytes, [&](std::int64_t lo, std::int64_t hi) { turbopan::copy_bytes(dst + lo, src + lo, static_cast<std::size_t>(hi - lo)); });
 }
 
 inline void fill_bytes(char* dst, std::int64_t count, const char* item, std::int64_t size) {
@@ -115,18 +117,19 @@ inline py::array shift(const py::array& values, std::int64_t periods, const py::
   const char* item_bytes = static_cast<const char*>(fill.data());
   {
     py::gil_scoped_release nogil;
-    const std::int64_t row_bytes = length * unit, kept = (length - (p < 0 ? -p : p)) * unit;
-    for (std::int64_t r = 0; r < rows; ++r) {
-      const char* s = src + r * row_bytes;
-      char* d = dst + r * row_bytes;
-      if (p >= 0) {
-        copy_bytes(d + p * unit, s, kept);
-        fill_bytes(d, p * unit / item, item_bytes, item);
-      } else {
-        copy_bytes(d, s - p * unit, kept);
-        fill_bytes(d + kept, -p * unit / item, item_bytes, item);
+    const std::int64_t row_bytes = length * unit, gone = (p < 0 ? -p : p) * unit, kept = row_bytes - gone;
+    // What a task writes may be a part of a row or several rows.
+    turbopan::parallel_for(rows * row_bytes / 64 + 1, std::int64_t{1} << 13, [&](std::int64_t lo, std::int64_t hi) {
+      const std::int64_t last = std::min(hi * 64, rows * row_bytes);
+      for (std::int64_t at = lo * 64; at < last;) {
+        const std::int64_t r = at / row_bytes, from = at - r * row_bytes, to = std::min(row_bytes, last - r * row_bytes);
+        const std::int64_t head = p >= 0 ? gone : 0;  // where the kept ones begin
+        const std::int64_t a = std::max(from, head), b = std::min(to, head + kept);
+        if (a < b) turbopan::copy_bytes(dst + r * row_bytes + a, src + r * row_bytes + a - head + (p < 0 ? gone : 0), static_cast<std::size_t>(b - a));
+        at = r * row_bytes + to;
       }
-    }
+    });
+    for (std::int64_t r = 0; r < rows; ++r) fill_bytes(dst + r * row_bytes + (p >= 0 ? 0 : kept), gone / item, item_bytes, item);
   }
   return like(values, std::move(out));
 }
@@ -393,7 +396,55 @@ void accumulate_columns(const double* x, double* out, std::int64_t rows, std::in
 // pandas' skipna accumulation of float64 down axis 0 (op 0 sum, 1 product, 2
 // max, 3 min), each line in order, as numpy does it. 1-D, or 2-D C- or
 // F-contiguous; the result keeps the layout.
-inline py::array accumulate(const py::array_t<double>& values, int op) {
+namespace detail_array {
+
+template <int Op>
+turbopan::Two accumulate_step(turbopan::Two state, turbopan::Two x) {
+  if constexpr (Op == 0) return state + x;
+  if constexpr (Op == 1) return state * x;
+  if constexpr (Op == 2) return larger(x, state);  // the state where they are equal
+  return smaller(x, state);
+}
+
+// accumulate_line for 2 * P columns at once: each step waits for the one
+// before, so several take hardly longer than one.
+template <int Op, std::size_t P>
+void accumulate_lanes(const double* const* in, double* const* out, std::int64_t length) {
+  using turbopan::Two;
+  const Two nan(std::numeric_limits<double>::quiet_NaN()), neutral(kNeutral<Op>);
+  Two state[P];
+  for (std::int64_t i = 0; i < length; ++i)
+    for (std::size_t p = 0; p < P; ++p) {
+      const Two v = turbopan::load_two(in[2 * p], in[2 * p + 1], i), here = v == v, x = pick(here, v, neutral);
+      state[p] = i == 0 ? x : accumulate_step<Op>(state[p], x);
+      turbopan::store_two(pick(here, state[p], nan), out[2 * p], out[2 * p + 1], i);
+    }
+}
+
+// Columns first..last, eight, four and two at a time.
+template <int Op>
+void accumulate_lines(const double* x, double* out, std::int64_t length, std::int64_t first, std::int64_t last) {
+  while (first < last) {
+    const double* in[8];
+    double* to[8];
+    const std::int64_t left = last - first, columns = left > 4 ? 8 : left > 2 ? 4 : left;
+    for (std::int64_t k = 0; k < columns; ++k) {
+      in[k] = x + (first + std::min(k, left - 1)) * length;
+      to[k] = out + (first + std::min(k, left - 1)) * length;
+    }
+    if (columns == 1) accumulate_line<Op>(in[0], to[0], length);
+    else if (columns == 2) accumulate_lanes<Op, 1>(in, to, length);
+    else if (columns == 4) accumulate_lanes<Op, 2>(in, to, length);
+    else accumulate_lanes<Op, 4>(in, to, length);
+    first += columns;
+  }
+}
+
+}  // namespace detail_array
+
+// None where a sum or a product leaves the range of float64, or adds infinities
+// of both signs: numpy gives a warning there.
+inline py::object accumulate(const py::array_t<double>& values, int op) {
   using namespace detail_array;
   if (op < 0 || op > 3) throw py::value_error("accumulate: unknown op");
   if (!contiguous(values) || values.ndim() < 1 || values.ndim() > 2)
@@ -403,32 +454,31 @@ inline py::array accumulate(const py::array_t<double>& values, int op) {
   const double* x = values.data();
   Buffer out = output_buffer(rows * cols, 8);
   auto* o = static_cast<double*>(out.data());
+  std::atomic<bool> warned{false};
   {
     py::gil_scoped_release nogil;
-    if (by_column) {
-      turbopan::parallel_for(cols, 1, [&](std::int64_t lo, std::int64_t hi) {
-        for (std::int64_t c = lo; c < hi; ++c) {
-          const double* src = x + c * rows;
-          double* dst = o + c * rows;
-          switch (op) {
-            case 0: accumulate_line<0>(src, dst, rows); break;
-            case 1: accumulate_line<1>(src, dst, rows); break;
-            case 2: cols == 1 ? accumulate_line_parallel<2>(src, dst, rows) : accumulate_line<2>(src, dst, rows); break;
-            default: cols == 1 ? accumulate_line_parallel<3>(src, dst, rows) : accumulate_line<3>(src, dst, rows); break;
-          }
-        }
+    const auto run = [&]<int Op>(std::integral_constant<int, Op>) {
+      if constexpr (Op >= 2) {
+        if (cols == 1) return accumulate_line_parallel<Op>(x, o, rows);
+      }
+      // columns together: eight for each thread, or whole rows at a time in cache lines
+      const std::int64_t grain = by_column ? std::max<std::int64_t>(8, (1 << 14) / std::max<std::int64_t>(rows, 1)) : 64;
+      const std::int64_t threads = std::clamp<std::int64_t>(rows * cols >> 14, 1, turbopan::num_threads());
+      turbopan::parallel_for(cols, by_column ? std::min(grain, (cols + threads - 1) / threads) : grain, [&](std::int64_t lo, std::int64_t hi) {
+        std::feclearexcept(FE_INVALID | FE_OVERFLOW);
+        if (by_column) accumulate_lines<Op>(x, o, rows, lo, hi);
+        else accumulate_columns<Op>(x, o, rows, cols, lo, hi);
+        if (Op < 2 && std::fetestexcept(FE_INVALID | FE_OVERFLOW)) warned = true;
       });
-    } else {  // whole rows at a time, columns split in cache-line multiples
-      turbopan::parallel_for(cols, 64, [&](std::int64_t lo, std::int64_t hi) {
-        switch (op) {
-          case 0: accumulate_columns<0>(x, o, rows, cols, lo, hi); break;
-          case 1: accumulate_columns<1>(x, o, rows, cols, lo, hi); break;
-          case 2: accumulate_columns<2>(x, o, rows, cols, lo, hi); break;
-          default: accumulate_columns<3>(x, o, rows, cols, lo, hi); break;
-        }
-      });
+    };
+    switch (op) {
+      case 0: run(std::integral_constant<int, 0>{}); break;
+      case 1: run(std::integral_constant<int, 1>{}); break;
+      case 2: run(std::integral_constant<int, 2>{}); break;
+      default: run(std::integral_constant<int, 3>{}); break;
     }
   }
+  if (warned) return py::none();
   return like(values, std::move(out));
 }
 

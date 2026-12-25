@@ -5,6 +5,7 @@
 #include <type_traits>
 
 #include "algo_detail.h"
+#include "turbopan/two.h"
 
 namespace turbopan::algo::detail {
 
@@ -87,6 +88,44 @@ struct VarCell {  // Welford, merged with Chan's formula
     mean += d * nb / (na + nb);
     m2 += o.m2 + d * d * na * nb / (na + nb);
     n += o.n;
+  }
+};
+
+// SumCell and VarCell for two columns at a time, bit for bit; NaN is skipped.
+struct SumTwo {
+  Two s, c, n;
+  TURBOPAN_INLINE void add_raw(Two v, Two counts) {
+    const Two y = v - c, t = s + y, lost = t - s - y;
+    c = pick(counts, lost & (lost == lost), c);
+    s = pick(counts, t, s);
+  }
+  TURBOPAN_INLINE void add(Two v) {
+    const Two ok = v == v;
+    add_raw(v, ok);
+    n = n + (ok & Two(1.0));
+  }
+  void merge(const SumTwo& o) {
+    const Two all = Two(0.0) == Two(0.0);
+    add_raw(o.s, all);
+    add_raw(-o.c, all);
+    n = n + o.n;
+  }
+};
+
+struct VarTwo {
+  Two mean, m2, n;
+  TURBOPAN_INLINE void add(Two v) {
+    const Two ok = v == v, d = v - mean;
+    n = n + (ok & Two(1.0));
+    const Two next = mean + d / n;
+    m2 = pick(ok, m2 + d * (v - next), m2);
+    mean = pick(ok, next, mean);
+  }
+  void merge(const VarTwo& o) {
+    const Two ok = o.n > Two(0.0), d = o.mean - mean, both = n + o.n;
+    m2 = pick(ok, m2 + (o.m2 + d * d * n * o.n / both), m2);
+    mean = pick(ok, mean + d * o.n / both, mean);
+    n = both;
   }
 };
 

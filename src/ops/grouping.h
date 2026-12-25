@@ -263,12 +263,13 @@ DenseRange dense_range(const i64* v, i64 n, i64 limit) {
 
 // Distinct keys, at most `most`, with the first row of each.
 struct FirstRows {
-  std::vector<u64> keys;
-  std::vector<i64> first;
+  Buffer kept_keys, kept_first;  // unwritten: only what is used is touched
+  u64* keys;
+  i64* first;
   KeySet set;
 
-  explicit FirstRows(i64 most) : keys(static_cast<size_t>(most)), first(static_cast<size_t>(most)) {
-    set.reset(keys.data(), 512);
+  explicit FirstRows(i64 most) : kept_keys(make<u64>(most)), kept_first(make<i64>(most)), keys(as<u64>(kept_keys)), first(as<i64>(kept_first)) {
+    set.reset(keys, 512);
   }
   std::uint32_t insert(u64 key, i64 row) {
     const std::uint32_t before = set.size(), id = set.insert(key);
@@ -308,10 +309,11 @@ struct FewGroups {
     }
     n = rows;
     chunks = chunk_count(n);
-    std::vector<std::unique_ptr<FirstRows>> parts(static_cast<size_t>(chunks));
+    std::vector<std::unique_ptr<FirstRows>> parts;
+    for (int t = 0; t < chunks; ++t) parts.push_back(std::make_unique<FirstRows>(kMost + kStep));
     std::atomic<bool> too_many{false};
     parallel_run(chunks, [&](int t) {
-      auto part = std::make_unique<FirstRows>(kMost + kStep);
+      FirstRows* part = parts[static_cast<size_t>(t)].get();
       const i64 hi = edge(t + 1);
       for (i64 lo = edge(t); lo < hi; lo += kStep) {
         if (too_many.load(std::memory_order_relaxed)) return;
@@ -319,16 +321,27 @@ struct FewGroups {
           visit(t, i, K::missing(v[i]) ? kMissing : static_cast<std::uint16_t>(part->insert(K::ord(v[i]), i)));
         if (part->set.size() > kMost) too_many.store(true, std::memory_order_relaxed);
       }
-      parts[static_cast<size_t>(t)] = std::move(part);
     });
     if (too_many.load()) return false;
-    all = std::make_unique<FirstRows>(chunks * kMost);
+    i64 most = 0;
+    for (const auto& part : parts) most += part->set.size();
+    all = std::make_unique<FirstRows>(std::max<i64>(most, 1));
     number_of.resize(static_cast<size_t>(chunks));
     for (size_t t = 0; t < number_of.size(); ++t) {
       for (std::uint32_t id = 0; id < parts[t]->set.size(); ++id)
         number_of[t].push_back(all->insert(parts[t]->keys[id], parts[t]->first[id]));
     }
     return true;
+  }
+
+  // codes[i] = number_of for the chunk's key number local[i], -1 for a missing key.
+  void write_codes(const std::uint16_t* local, i64* codes) const {
+    const bool past = n * 8 >= kStreamBytes && line_aligned(codes);
+    parallel_run(chunks, [&](int t) {
+      const i64* number = number_of[static_cast<size_t>(t)].data();
+      write_lines(codes, edge(t), edge(t + 1), past, [&](i64 i) { return local[i] == kMissing ? i64{-1} : number[local[i]]; });
+      if (past) stream_fence();
+    });
   }
 };
 
@@ -355,15 +368,9 @@ i64 group_rows_few(const typename K::T* v, i64 n, bool sort, i64* codes, Buffer&
     for (auto& numbers : found.number_of)
       for (i64& g : numbers) g = rank[static_cast<size_t>(g)];
   } else {
-    std::copy_n(found.all->first.begin(), groups, first);
+    std::copy_n(found.all->first, groups, first);
   }
-  const bool past = n * 8 >= kStreamBytes && line_aligned(codes);
-  parallel_run(found.chunks, [&](int t) {
-    const i64* number = found.number_of[static_cast<size_t>(t)].data();
-    write_lines(codes, found.edge(t), found.edge(t + 1), past,
-                [&](i64 i) { return local[i] == FewGroups::kMissing ? i64{-1} : number[local[i]]; });
-    if (past) stream_fence();
-  });
+  found.write_codes(local, codes);
   return groups;
 }
 

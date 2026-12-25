@@ -203,13 +203,10 @@ bool is_missing(const char* p, u32 n) {
 
 Class classify_word(const char* p, u32 n, double* bool_out) {
   if (is_missing(p, n)) return kNA;
-  const auto is = [&](const char* s) { return std::strlen(s) == n && std::memcmp(p, s, n) == 0; };
-  if (n == 4 && (is("True") || is("TRUE") || is("true"))) {
-    *bool_out = 1;
-    return kBool;
-  }
-  if (n == 5 && (is("False") || is("FALSE") || is("false"))) {
-    *bool_out = 0;
+  // In upper or lower case, letter by letter.
+  const auto is = [&](const char* s) { return std::equal(p, p + n, s, [](char a, char b) { return (a | 0x20) == b; }); };
+  if ((n == 4 && is("true")) || (n == 5 && is("false"))) {
+    *bool_out = n == 4 ? 1 : 0;
     return kBool;
   }
   // Any spelling of infinity or NaN, with signs and blanks around it.

@@ -5,6 +5,7 @@
 #include <bit>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <vector>
 
 #include "grouping.h"
@@ -30,9 +31,27 @@ std::uint32_t code_point(const StrRef& s, i64 i) {
 
 const std::uint8_t* bytes(const StrRef& s) { return static_cast<const std::uint8_t*>(s.data); }
 
+template <class T>
+u64 load(const std::uint8_t* p) {
+  T x;
+  std::memcpy(&x, p, sizeof(T));
+  return x;
+}
+
+// 1 to 7 bytes in one word: those of one length differ where the bytes do.
+u64 few_bytes(const std::uint8_t* p, i64 n) {
+  if (n >= 4) return load<std::uint32_t>(p) | load<std::uint32_t>(p + n - 4) << 32;
+  return p[0] | static_cast<u64>(p[n / 2]) << 8 | static_cast<u64>(p[n - 1]) << 16;
+}
+
 bool equal(const StrRef& a, const StrRef& b) {
   if (a.length != b.length || a.width != b.width) return false;
-  return a.data == b.data || std::memcmp(a.data, b.data, static_cast<size_t>(a.length * a.width)) == 0;
+  if (a.data == b.data) return true;
+  const i64 n = a.length * a.width;
+  const std::uint8_t *x = bytes(a), *y = bytes(b);
+  if (n > 16) return std::memcmp(x, y, static_cast<size_t>(n)) == 0;
+  if (n >= 8) return load<u64>(x) == load<u64>(y) && load<u64>(x + n - 8) == load<u64>(y + n - 8);
+  return n == 0 || few_bytes(x, n) == few_bytes(y, n);
 }
 
 // <0, 0 or >0 by code point, given that the first `from` code points agree.
@@ -100,11 +119,7 @@ u64 hash_string(const StrRef& s) {
     std::memcpy(&w, p, 8);
     absorb(w);
   }
-  if (n > 0) {
-    w = 0;
-    std::memcpy(&w, p, static_cast<size_t>(n));
-    absorb(w);
-  }
+  if (n > 0) absorb(few_bytes(p, n));
   return mix(h);
 }
 
@@ -287,6 +302,80 @@ void sort_refs(const StrRef* refs, const i64* rows, i64 n, bool ascending, i64* 
   }
 }
 
+// Numbers strings in one pass over a table, for one thread: rows that share an
+// object with one of the last few are not read.
+i64 factorize_on_one(const void* const* objects, i64 n, StrResolver resolve, bool sort, i64* codes, Buffer& first_rows) {
+  struct Entry {
+    u64 hash;
+    i64 code;  // -1: free
+  };
+  struct Seen {
+    const void* object;
+    i64 code;
+  };
+  std::vector<Entry> table(256, Entry{0, -1});
+  std::vector<StrRef> strings;
+  std::vector<i64> first;
+  Seen seen[256] = {};
+  const auto place_of = [](const void* object) { return (reinterpret_cast<std::uintptr_t>(object) >> 4) * 0x9E3779B97F4A7C15ull >> 56; };
+  const auto code_of = [&](const StrRef& s, i64 row) {
+    const u64 hash = hash_string(s);
+    size_t mask = table.size() - 1, at = hash & mask;
+    for (; table[at].code >= 0; at = (at + 1) & mask)
+      if (table[at].hash == hash && equal(s, strings[static_cast<size_t>(table[at].code)])) return table[at].code;
+    const i64 code = static_cast<i64>(strings.size());
+    strings.push_back(s);
+    first.push_back(row);
+    table[at] = {hash, code};
+    if (strings.size() * 2 > table.size()) {
+      // most rows so far are new strings: the rest will be, too
+      const bool many = static_cast<i64>(strings.size()) * 2 > row;
+      std::vector<Entry> wider(many ? std::bit_ceil(static_cast<size_t>(n) * 2) : table.size() * 4, Entry{0, -1});
+      mask = wider.size() - 1;
+      for (const Entry& e : table) {
+        if (e.code < 0) continue;
+        size_t to = e.hash & mask;
+        while (wider[to].code >= 0) to = (to + 1) & mask;
+        wider[to] = e;
+      }
+      table.swap(wider);
+    }
+    return code;
+  };
+  for (i64 i = 0; i < n; i += kBlock) {
+    const i64 m = std::min(kBlock, n - i);
+    for (i64 j = 0; j < m; ++j) TURBOPAN_PREFETCH(objects[i + j]);
+    for (i64 j = i; j < i + m; ++j) {
+      Seen& last = seen[place_of(objects[j])];
+      if (last.object == objects[j] && last.object) {
+        codes[j] = last.code;
+        continue;
+      }
+      StrRef s;
+      if (!resolve(objects[j], &s)) return -1;
+      codes[j] = s.missing() ? -1 : code_of(s, j);
+      last = {objects[j], codes[j]};
+    }
+  }
+  const i64 groups = static_cast<i64>(strings.size());
+  first_rows = make<i64>(std::max<i64>(groups, 1));
+  i64* rows = as<i64>(first_rows);
+  if (!sort || groups < 2) {
+    std::copy(first.begin(), first.end(), rows);
+    return groups;
+  }
+  std::vector<i64> each(static_cast<size_t>(groups)), sorted(each), rank(each);
+  std::iota(each.begin(), each.end(), i64{0});
+  sort_refs(strings.data(), each.data(), groups, true, sorted.data());
+  for (i64 r = 0; r < groups; ++r) {
+    rank[static_cast<size_t>(sorted[static_cast<size_t>(r)])] = r;
+    rows[r] = first[static_cast<size_t>(sorted[static_cast<size_t>(r)])];
+  }
+  for (i64 i = 0; i < n; ++i)
+    if (codes[i] >= 0) codes[i] = rank[static_cast<size_t>(codes[i])];
+  return groups;
+}
+
 }  // namespace
 
 double repeated_share(const void* const* objects, i64 n) {
@@ -315,17 +404,24 @@ double repeated_share(const void* const* objects, i64 n) {
 i64 factorize_strings(const void* const* objects, i64 n, StrResolver resolve, bool sort, i64* codes,
                       Buffer& first_rows) {
   if (n <= 0) return 0;
+  if (n <= 1 << 15 || num_threads() == 1) return factorize_on_one(objects, n, resolve, sort, codes, first_rows);
   Buffer refs;
-  if (repeated_share(objects, n) < 0.3) {
+  const bool repeated = repeated_share(objects, n) >= 0.3;
+  if (repeated && n <= 1 << 17) return factorize_on_one(objects, n, resolve, sort, codes, first_rows);
+  if (!repeated) {
     if (!resolve_all(objects, n, resolve, refs)) return -1;
     return factorize_refs(as<StrRef>(refs), n, sort, codes, first_rows);
   }
 
   // Repeated objects: group by address first, then read each string once.
   static_assert(sizeof(void*) == sizeof(i64));
-  Buffer first_buf;
-  const i64 distinct = group_rows<KeyI64>(reinterpret_cast<const i64*>(objects), n, codes, first_buf);
-  const i64* first = as<i64>(first_buf);
+  const auto* places = reinterpret_cast<const i64*>(objects);
+  Buffer first_buf, local_buf = make<std::uint16_t>(n);
+  auto* local = as<std::uint16_t>(local_buf);
+  FewGroups found;
+  const bool few = found.find<KeyI64>(places, n, [local](int, i64 i, std::uint16_t id) { local[i] = id; });
+  const i64 distinct = few ? found.groups() : group_rows<KeyI64>(places, n, codes, first_buf);
+  const i64* first = few ? found.all->first : as<i64>(first_buf);
   std::vector<const void*> unique(static_cast<size_t>(distinct));
   for (i64 g = 0; g < distinct; ++g) unique[static_cast<size_t>(g)] = objects[first[g]];
   if (!resolve_all(unique.data(), distinct, resolve, refs)) return -1;
@@ -334,6 +430,12 @@ i64 factorize_strings(const void* const* objects, i64 n, StrResolver resolve, bo
   if (groups < 0) return -1;
   i64* rows = as<i64>(first_rows);
   for (i64 g = 0; g < groups; ++g) rows[g] = first[rows[g]];
+  if (few) {
+    for (auto& numbers : found.number_of)
+      for (i64& g : numbers) g = map[static_cast<size_t>(g)];
+    found.write_codes(local, codes);
+    return groups;
+  }
   run_chunks(chunk_count(n), n, [&](int, i64 lo, i64 hi) {
     for (i64 i = lo; i < hi; ++i) codes[i] = map[static_cast<size_t>(codes[i])];
   });

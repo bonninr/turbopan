@@ -25,18 +25,13 @@ int last_caches();
 // as many: loops that cut the same data in the same way find it in the cache.
 void parallel_run(int tasks, const std::function<void(int)>& job);
 
-// Parallel loop over [0, n) with a minimum grain size.
+// Parallel loop over [0, n): no task gets less than `grain`.
 template <class F>
 void parallel_for(std::int64_t n, std::int64_t grain, F&& f) {
   if (n <= 0) return;
   if (grain <= 0) grain = 1;
   const int threads = num_threads();
-  if (threads <= 1 || n < grain) {
-    f(std::int64_t{0}, n);
-    return;
-  }
-  const int tasks = static_cast<int>(
-      std::min<std::int64_t>(threads, (n + grain - 1) / grain));
+  const int tasks = static_cast<int>(std::min<std::int64_t>(threads, n / grain));
   if (tasks <= 1) {
     f(std::int64_t{0}, n);
     return;

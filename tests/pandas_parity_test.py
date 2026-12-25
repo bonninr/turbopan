@@ -465,7 +465,7 @@ for name, fn, native in [
 for how in ("cumsum", "cumprod", "cummax", "cummin"):
     case(f"{how} f", lambda how=how: getattr(df["f"], how)(), "accumulate", exact=True)
     case(f"{how} fn", lambda how=how: getattr(df["fn"], how)(), "accumulate", exact=True)
-    case(f"{how} special", lambda how=how: getattr(special, how)(), "accumulate", exact=True)
+    case(f"{how} special", lambda how=how: getattr(special, how)(), *(("accumulate",) if how in ("cummax", "cummin") else ()), exact=True)
     case(f"{how} frame", lambda how=how: getattr(f2, how)(), "accumulate", exact=True)
     case(f"{how} frame holes", lambda how=how: getattr(f2c, how)(), "accumulate", exact=True)
     case(f"{how} keep na", lambda how=how: getattr(df["fn"], how)(skipna=False), exact=True)

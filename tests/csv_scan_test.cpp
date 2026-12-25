@@ -113,8 +113,8 @@ TEST(single_values) {
   for (const char* s : {"0", "7", "-12", "007", "9223372036854775807", "\"5\""}) CHECK_EQ(type_of(s), std::string("int"));
   for (const char* s : {"1.5", ".5", "5.", "1e5", "-1E-3", "", "NA", "nan", "-0.0", "0.1234567890123456789012345", "1.#QNAN", "-1.#IND"})
     CHECK_EQ(type_of(s), std::string("float"));
-  for (const char* s : {"True", "false"}) CHECK_EQ(type_of(s), std::string("bool"));
-  for (const char* s : {"abc", "2020-01-01", "1.2.3", "12:30", "tRue", "\"a,b\"", "1 2", "0x1A", "5%"})
+  for (const char* s : {"True", "false", "tRue", "FALSE"}) CHECK_EQ(type_of(s), std::string("bool"));
+  for (const char* s : {"abc", "2020-01-01", "1.2.3", "12:30", "Truer", "\"a,b\"", "1 2", "0x1A", "5%"})
     CHECK_EQ(type_of(s), std::string("text"));
   for (const char* s : {"9223372036854775808", "-0", "+5", "-", ".", "1e", "inf", "-Infinity", "1e999", " 5", "5 ", "a\"b", "\"a\"b", "\"open"})
     CHECK_EQ(type_of(s), std::string("rejected"));
