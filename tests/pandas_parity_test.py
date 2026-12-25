@@ -149,14 +149,14 @@ case("sort with key", lambda: df.sort_values("i", key=lambda c: -c, kind="stable
 for by in ["few", "many", "wide", "fk", "i", "big", "t", "s"]:
     for how in ["sum", "mean", "min", "max", "var", "std", "count", "size", "median", "first"]:
         native = ("groupby",) if how in ("sum", "mean", "min", "max", "var", "std") else ()
-        native = {"count": ("group_count",), "size": ("group_size",)}.get(how, native)
+        native = {"count": ("group_count",), "size": ("group_counts",)}.get(how, native)
         case(
             f"groupby {by} {how}",
             lambda by=by, how=how: getattr(df.groupby(by)[["f", "fn", "i"]], how)(),
             *native,
             exact=how in ("min", "max", "count", "size", "first", "median"),
         )
-case("groupby series count", lambda: df.groupby("few")["fn"].count(), "group_count")
+case("groupby series count", lambda: df.groupby("few")["fn"].count(), "group_counts")
 
 # numpy functions of one Series
 positive = df["f"].abs() + 0.5
@@ -277,9 +277,9 @@ case("group keys stay writable", keys_stay_writable, "group_keys", exact=APPROX)
 case("groupby f32 count", lambda: df.groupby("many")[["f32", "i32"]].count(), "group_count")
 case("groupby count dropna=False", lambda: df.groupby("fk", dropna=False)[["fn", "i"]].count(), "group_count")
 case("groupby count datetime", lambda: df.groupby("few")[["t", "fn"]].count())
-case("groupby size dropna=False", lambda: df.groupby("fk", dropna=False).size(), "group_size")
-case("groupby series size", lambda: df.groupby("many")["f"].size(), "group_size")
-case("groupby two keys size", lambda: df.groupby(["few", "i32"]).size(), "group_size")
+case("groupby size dropna=False", lambda: df.groupby("fk", dropna=False).size(), "group_counts")
+case("groupby series size", lambda: df.groupby("many")["f"].size(), "group_counts")
+case("groupby two keys size", lambda: df.groupby(["few", "i32"]).size(), "group_counts")
 case("groupby unsorted", lambda: df.groupby("wide", sort=False)["f"].sum(), "groupby", "factorize_array", exact=APPROX)
 case("groupby two keys", lambda: df.groupby(["few", "i32"])[["f", "i"]].mean(), "groupby", exact=APPROX)
 case("groupby dropna=False", lambda: df.groupby("fk", dropna=False)["f"].sum(), exact=APPROX)
@@ -485,11 +485,11 @@ case("diff mixed frame", lambda: df[["f", "i", "i32", "fn"]].diff(2), "diff", ex
 case("diff bool", lambda: (df["f"] > 0).diff())
 case("diff datetime", lambda: df["t"].diff())
 case("diff int8", lambda: df["i"].astype("int8").diff())
-case("astype int", lambda: df["f"].mul(1e6).astype("int64"), "float_to_int")
-case("astype int frame", lambda: f2.mul(1e3).astype("int64"), "float_to_int")
+case("astype int", lambda: df["f"].mul(1e6).astype("int64"), "astype_small")
+case("astype int frame", lambda: f2.mul(1e3).astype("int64"), "astype_small")
 case("astype int32 f32", lambda: df["f32"].mul(1e3).astype("int32"), "float_to_int")
 case("astype int huge", lambda: (df["f"] * 1e19).astype("int64"))
-case("astype int negative zero", lambda: pd.Series(np.tile([-0.0, -0.5, 0.5, -1.5], N // 4)).astype("int64"), "float_to_int")
+case("astype int negative zero", lambda: pd.Series(np.tile([-0.0, -0.5, 0.5, -1.5], N // 4)).astype("int64"), "astype_small")
 case("astype int nan raises", lambda: df["fn"].astype("int64"))
 case("astype int inf raises", lambda: special.astype("int64"))
 case("astype uint", lambda: df["f"].abs().astype("uint64"))
@@ -609,7 +609,7 @@ for col in STR:
     case(f"str factorize na {col}", lambda col=col: st[col].factorize(use_na_sentinel=False))
     case(f"str unique {col}", lambda col=col: st[col].unique(), "unique")
     case(f"str nunique {col}", lambda col=col: st[col].nunique())
-    case(f"str value_counts {col}", lambda col=col: st[col].value_counts(), "value_counts")
+    case(f"str value_counts {col}", lambda col=col: st[col].value_counts(), "value_counts" if col == "obj" else "value_counts_direct")
     case(f"str value_counts na {col}", lambda col=col: st[col].value_counts(dropna=False))
     case(f"str drop_duplicates {col}", lambda col=col: st.drop_duplicates(col))
     case(f"str take {col}", lambda col=col: st[[col]].iloc[idx])
@@ -654,7 +654,7 @@ for col in STR:
         case(f"str.{name} {col}", lambda col=col, fn=fn: fn(st[col]))
 case("str eq native", lambda: st["few"] == "a", "str_compare")
 case("str eq column native", lambda: st["few"] == st["other"], "str_compare")
-case("str upper native", lambda: st["full"].str.upper(), "str_upper")
+case("str upper native", lambda: st["full"].str.upper(), "str_map")
 case("str zfill native", lambda: st["full"].str.zfill(9), "str_map")
 case("str contains native", lambda: st["many"].str.contains("99"), "str_contains")
 case("str startswith native", lambda: st["many"].str.startswith("user_01"), "str_startswith")
@@ -769,20 +769,22 @@ for frame, name in [(f2, "finite"), (f2c, "nan"), (df[["f", "i", "few"]], "ints"
 case("corr native", lambda: f2.corr(), "corr", exact=APPROX)
 case("corr series", lambda: df["f"].corr(df["fn"]), exact=APPROX)
 case("isin ints", lambda: df["i"].isin([1, 2, 3, 10**12]), "isin")
-case("isna float", lambda: df["fn"].isna(), "isna")
-case("notna float", lambda: df["fn"].notna(), "isna")
+case("isna float", lambda: df["fn"].isna())
+case("notna float", lambda: df["fn"].notna())
+long = pd.DataFrame({"a": np.where(np.arange(400_000) % 7, 1.5, np.nan), "b": np.arange(400_000) / 3})
+case("isna long", lambda: (long["a"].isna(), long["b"].notna().sum(), long.isna()), "isna")
 case("isna f32", lambda: df["f32"].where(df["b"]).isna(), "isna")
-case("isna special", lambda: special.isna(), "isna")
+case("isna special", lambda: special.isna())
 case("isna datetime", lambda: df["t"].isna(), "isna")
 case("isna timedelta", lambda: (df["t"] - df["t"].min()).isna(), "isna")
 case("take in order", lambda: df[["fn", "s"]].take(np.arange(N)), "range_indexer")
 case("take nearly in order", lambda: df[["fn", "s"]].take(np.r_[np.arange(N - 1), 0]), "range_indexer")
-case("isna frame", lambda: f2c.isna(), "isna")
-case("isna frame mixed", lambda: df[["fn", "t", "i", "s"]].isna(), "isna")
+case("isna frame", lambda: f2c.isna())
+case("isna frame mixed", lambda: df[["fn", "t", "i", "s"]].isna())
 case("isna strided", lambda: df["fn"].iloc[::2].isna())
 case("isna ints", lambda: df["i"].isna())
-case("dropna float", lambda: df["fn"].dropna(), "isna")
-case("fillna mask", lambda: df["fn"].isna().sum(), "isna")
+case("dropna float", lambda: df["fn"].dropna())
+case("fillna mask", lambda: df["fn"].isna().sum())
 case("isin one", lambda: df["i"].isin([5]), "isin")
 case("isin extremes", lambda: df["big"].isin([-(2**63), 2**63 - 1, 0, int(df["big"].iloc[7])]), "isin")
 case("isin eight", lambda: df["i"].isin(list(range(-4, 4))), "isin")
@@ -798,7 +800,7 @@ case("isin frame", lambda: df[["i", "few"]].isin([1, 2]))
 for col in ["f", "fn", "i"]:
     for how in ["sum", "mean", "var", "std", "min", "max"]:
         ex = how in ("min", "max")
-        native = "rolling" if col != "i" else "rolling_" + ("var" if how == "std" else how)
+        native = "rolling"
         for kw in [{"window": 20}, {"window": 7, "min_periods": 1}, {"window": 5, "center": True}, {"window": 1}]:
             case(
                 f"rolling {col} {how} {kw}",

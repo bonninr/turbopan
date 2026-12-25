@@ -24,6 +24,8 @@ def case(name, fn, *kernels, exact=EXACT):
 
 
 def check(expected, actual, exact):
+    if type(expected) is not type(actual) and str in (type(expected), type(actual)):
+        raise AssertionError(f"expected {str(expected)[:200]}, got {str(actual)[:200]}")  # one of them raised
     kw = {"check_exact": True} if exact else {"check_exact": False, "rtol": 1e-9, "atol": 1e-9}
     if isinstance(expected, pd.DataFrame):
         tm.assert_frame_equal(actual, expected, **kw)
@@ -33,8 +35,11 @@ def check(expected, actual, exact):
         tm.assert_index_equal(actual, expected)
     elif isinstance(expected, tuple):
         assert len(expected) == len(actual)
-        for e, a in zip(expected, actual):
-            check(e, a, exact)
+        for k, (e, a) in enumerate(zip(expected, actual)):
+            try:
+                check(e, a, exact)
+            except AssertionError as err:
+                raise AssertionError(f"part {k} ({str(e if isinstance(e, str) else e[0] if isinstance(e, tuple) and e else expected[0])[:80]}): {err}") from None
     elif isinstance(expected, np.ndarray):
         assert expected.dtype == actual.dtype, (expected.dtype, actual.dtype)
         if expected.dtype == object:
@@ -47,16 +52,28 @@ def check(expected, actual, exact):
         tm.assert_extension_array_equal(actual, expected)
     else:
         assert type(expected) is type(actual), (type(expected), type(actual))
-        if expected is None or expected is pd.NaT:
+        if expected is None or expected is pd.NaT or expected is pd.NA:
             assert actual is expected
         elif expected != expected:
             assert actual != actual, (expected, actual)
         elif isinstance(expected, pd.Timedelta):
             assert expected.unit == actual.unit and np.isclose(expected.value, actual.value, rtol=1e-9)
-        elif exact:
+        elif exact or not isinstance(expected, (float, complex, np.inexact)):
             assert expected == actual, (expected, actual)
         else:
             assert np.isclose(expected, actual, rtol=1e-9, atol=1e-9), (expected, actual)
+
+
+def attempts(calls):
+    """What each call returns or raises, as ((name, result), ...): many small
+    calls for one switch between pandas and the accelerated one."""
+    results = []
+    for name, fn in calls:
+        try:
+            results.append((name, fn()))
+        except Exception as err:
+            results.append((name, f"{type(err).__name__}: {err}"))
+    return tuple(results)
 
 
 def run(fn):

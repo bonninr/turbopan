@@ -11,7 +11,7 @@ from pandas.core.groupby.generic import DataFrameGroupBy, SeriesGroupBy
 from pandas.core.indexes.api import default_index
 
 from ._core import kernels
-from .arrays import MIN_ELEMENTS, factorize_objects, is_plain, key_array, objects
+from .arrays import ANY, MIN_ELEMENTS, factorize_objects, is_plain, key_array, objects
 
 _INT = np.dtype(np.int64)
 _MOST = np.iinfo(np.int64).max
@@ -19,9 +19,9 @@ _OWN_MISSING = (pd.arrays.StringArray, pd.arrays.DatetimeArray, pd.arrays.Timede
 _KEEP = {"first": 0, "last": 1, False: 2}
 
 
-def _labels(x):
+def _labels(x, least=MIN_ELEMENTS):
     """Group numbers as contiguous int64, or None."""
-    if not is_plain(x) or x.ndim != 1 or x.size < MIN_ELEMENTS or x.dtype.kind != "i":
+    if not is_plain(x) or x.ndim != 1 or x.size < least or x.dtype.kind != "i":
         return None
     return np.ascontiguousarray(x, dtype=np.int64)
 
@@ -68,7 +68,7 @@ def _row_key(values):
         return values.astype(np.int64), False
     if type(values) is pd.arrays.PeriodArray:
         return np.ascontiguousarray(values._ndarray), False
-    texts = objects(values)
+    texts = objects(values, ANY)
     if texts is None:
         keys = key_array(values)
         return None if keys is None else (keys, False)
@@ -79,7 +79,7 @@ def _row_key(values):
 def _one_missing(values):
     """Whether the missing items of an object array are one and the same, so
     that a hash table of objects takes them for equal."""
-    texts = objects(values)
+    texts = objects(values, ANY)
     return texts is None or len({id(x) for x in texts[pd.isna(texts)].tolist()}) < 2
 
 
@@ -90,14 +90,14 @@ def duplicated(values, keep="first", mask=None):
         if type(values) is not np.ndarray or mask is not None or (values.dtype == object and not _one_missing(values)):
             return NotImplemented
     key = _row_key(values)
-    if key is None or len(key[0]) < MIN_ELEMENTS:
+    if key is None:
         return NotImplemented
     found = kernels.repeated_rows([key[0]], [key[1]], _KEEP[keep])
     return NotImplemented if found is None else found
 
 
 def frame_duplicated(self, subset=None, keep="first"):
-    if type(self) is not pd.DataFrame or type(keep) not in (str, bool) or keep not in _KEEP or len(self) < MIN_ELEMENTS:
+    if type(self) is not pd.DataFrame or type(keep) not in (str, bool) or keep not in _KEEP:
         return NotImplemented
     columns = self.columns
     if not columns.is_unique or isinstance(columns, pd.MultiIndex):
@@ -130,7 +130,7 @@ def frame_duplicated(self, subset=None, keep="first"):
 # ---------------------------------------------------------------------------
 def _plain_groups(self):
     """The group numbers of a group by, or None."""
-    return _labels(self._grouper.ids) if type(self) in (SeriesGroupBy, DataFrameGroupBy) else None
+    return _labels(self._grouper.ids, ANY) if type(self) in (SeriesGroupBy, DataFrameGroupBy) else None
 
 
 def cumcount(self, ascending=True):

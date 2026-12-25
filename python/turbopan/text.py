@@ -17,7 +17,7 @@ import pandas as pd
 from pandas.api.extensions import no_default
 
 from ._core import kernels
-from .arrays import objects
+from .arrays import MIN_ELEMENTS, factorize_objects, objects
 
 #: Columns with fewer rows than this go to pandas.
 LEAST = 32
@@ -262,6 +262,25 @@ def _numbers(array, found, rest, dtype, missing):
     return found if found.dtype == np.float64 else found.astype(dtype, copy=False)
 
 
+def _once_each(native, array, texts, args, kwargs):
+    """The result of a native for each distinct text, handed to its rows, or
+    None where few texts repeat."""
+    if len(texts) < MIN_ELEMENTS or kernels.repeated_share(texts) < 0.5:
+        return None
+    found = factorize_objects(np.ascontiguousarray(texts), False)
+    if found is None:
+        return None
+    codes, distinct = found
+    missing = codes < 0
+    if missing.any():
+        codes[missing] = len(distinct)
+        distinct = np.append(distinct, np.array([np.nan], dtype=object))
+    made = native(array._from_backing_data(distinct), *args, **kwargs)
+    if made is NotImplemented:
+        return NotImplemented
+    return array._from_backing_data(kernels.take_objects(made._ndarray, codes)[1])
+
+
 def _simple(name, kernel):
     """A native for a method that maps texts to texts: kernel(texts, *args) is
     None, or NotImplemented for options it does not know."""
@@ -270,6 +289,9 @@ def _simple(name, kernel):
         texts = _texts(self)
         if texts is None:
             return NotImplemented
+        made = _once_each(native, self, texts, args, kwargs)
+        if made is not None:
+            return made
         found = kernel(texts, *args, **kwargs)
         if found is NotImplemented:
             return NotImplemented
@@ -410,6 +432,9 @@ def _str_extract(self, pat, flags=0, expand=True):
     texts, compiled = _texts(self), regex(pat, flags)
     if texts is None or compiled is None or not compiled.groups:
         return NotImplemented
+    made = _once_each(_str_extract, self, texts, (pat, flags, expand), {})
+    if made is not None:
+        return made
     # pandas has None, not NaN, where a match leaves the group out: those rows
     # are left to it.
     found = kernels.text_extract(texts, compiled, np.nan, True)

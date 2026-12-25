@@ -13,7 +13,10 @@ JOBS += [("fast_numbers_test.py", {"TURBOPAN_BITS": "1"}, str(i), "2") for i in 
 JOBS += [("packs_test.py", env) for env in ({}, {"TURBOPAN_PACKS": "0"}, {"TURBOPAN_BITS": "1"})]
 JOBS += [("pandas_parity_test.py", env, f"{i}/4") for env in ({}, {"TURBOPAN_CLUSTER_ROWS": "1"}) for i in range(4)]
 JOBS += [("rows_parity_test.py", env) for env in ({}, {"TURBOPAN_CLUSTER_ROWS": "1"}, {"TURBOPAN_THREADS": "2"})]
-JOBS += [("text_parity_test.py", {}, arg) for arg in ("patterns", "0/2", "1/2")]
+JOBS += [("text_parity_test.py", {}, arg) for arg in ("patterns", "0/4", "1/4", "2/4", "3/4")]
+SHARDS = {"direct": 3, "groups": 5, "windows": 3, "arith": 3, "small": 3}
+JOBS += [(f"{name}_parity_test.py", env, f"{i}/{n}") for name, n in SHARDS.items() for env in ({}, {"TURBOPAN_THREADS": "2"}) for i in range(n)]
+JOBS += [("csv_parity_test.py", {})]
 JOBS += [("columns_parity_test.py", env) for env in ({}, {"TURBOPAN_THREADS": "2"})]
 
 

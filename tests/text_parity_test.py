@@ -187,6 +187,17 @@ case("many lower", lambda: many.str.lower(), "str_lower")
 case("many extract", lambda: many.str.extract(r"(\d+), (\w+)"), "str_extract")
 case("many count", lambda: many.str.count(r"\d"), "str_count")
 case("many split", lambda: many.str.split(expand=True), "str_split")
+pool = ["Mr. Ab", "é Ü", "  a b\t", "", "ß", "ab-12", None, "\x1c", "ŉ", "aé1"]
+for name, kinds in {"few": pool, "some": pool + [f" Word {k}, x{k % 7} " for k in range(400)], "plain": [f"Key {k}" for k in range(90)]}.items():
+    again = pd.Series(pd.Series(kinds, dtype="str").array.take(rng.integers(0, len(kinds), 70_000)), index=np.arange(70_000) * 2, name="t")
+    columns[name + " again"] = again
+    for how in ("lower", "upper", "title", "capitalize", "swapcase", "casefold", "strip", "lstrip", "rstrip"):
+        case(f"{name} again {how}", lambda again=again, how=how: getattr(again.str, how)())
+    case(f"{name} again slice", lambda again=again: (again.str[1:3], again.str[0], again.str.slice(-2)))
+    case(f"{name} again replace", lambda again=again: (again.str.replace("a", "bb"), again.str.replace(r"(\w)\d", r"\1", regex=True)))
+    case(f"{name} again extract", lambda again=again: again.str.extract(r"(\d+)", expand=False))
+    case(f"{name} again extract absent", lambda again=again: list(map(str, again.str.extract(r"(\d)|a", expand=False))))
+    case(f"{name} again wrong", lambda again=again: again.str.strip(3))
 mixed = pd.Series([1, "a", None, "B"] * 100, dtype=object)
 case("mixed objects", lambda: mixed.str.lower())
 

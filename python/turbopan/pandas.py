@@ -26,17 +26,26 @@ import operator
 import os
 import sys
 import threading
+import types
 import warnings
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pandas as pd
+from pandas._config import using_string_dtype
 from pandas._libs.lib import no_default
+from pandas._libs.window import aggregations
+from pandas.api.types import is_integer
+from pandas.core.indexers.objects import BaseIndexer
+from pandas.core.internals.managers import BlockManager
+from pandas.core.window.ewm import ExponentialMovingWindow
+from pandas.core.window.expanding import Expanding
+from pandas.core.window.rolling import Rolling
 
 from ._core import kernels
-from . import dates, fast_frames, fast_numbers, labels, memory, packs, steps, text
-from .arrays import MIN_ELEMENTS, NAT
+from . import arith, build, dates, direct, fast_frames, fast_numbers, groups, labels, memory, packs, steps, text, totals
+from .arrays import ANY, MIN_ELEMENTS, NAT
 from .arrays import box_like as _box_like
 from .arrays import factorize_objects as _factorize_objects
 from .arrays import hashable as _hashable
@@ -92,10 +101,17 @@ def _accelerate(name, native, original, sized=(), least=None):
     gate = kernels.gate(native, original, places, word, MIN_ELEMENTS if least is None else least)
     for attr in ("__name__", "__qualname__", "__doc__", "__module__"):
         setattr(gate, attr, getattr(original, attr, None))
+    # pandas asks for the signature of methods it finds by name. The original may be a gate itself.
+    said = _signature(original) if isinstance(original, types.FunctionType) else getattr(original, "__signature__", None)
+    if said is not None:
+        gate.__signature__ = said
     gate.__wrapped__ = original
     _original[name] = original
     _gates.append((name, gate))
     return gate
+
+
+_signature = functools.lru_cache(None)(inspect.signature)
 
 
 def _rebind(changes) -> None:
@@ -204,6 +220,7 @@ def _patch(to) -> None:
     from pandas._libs.tslibs import fields, vectorized
     from pandas._libs.window import aggregations
     from pandas.core import algorithms, indexing, nanops, sorting
+    from pandas.core.apply import Apply
     from pandas.core.array_algos import quantile, take, transforms
     from pandas.core.arrays.datetimelike import DatetimeLikeArrayMixin, TimelikeOps
     from pandas.core.arrays.string_ import BaseStringArray
@@ -216,7 +233,8 @@ def _patch(to) -> None:
     from pandas.core.indexers.objects import FixedWindowIndexer
     from pandas.core.indexes import accessors
     from pandas.core.internals import blocks, managers
-    from pandas.core.reshape import merge
+    from pandas.core import resample
+    from pandas.core.reshape import encoding, merge, pivot, tile
     from pandas.core.strings.accessor import StringMethods
     from pandas.core.strings.object_array import ObjectStringArrayMixin
     from pandas.core.tools import datetimes
@@ -235,11 +253,11 @@ def _patch(to) -> None:
     steps.patch(to)
     first = (0,)
     to.function("sort", sorting, "nargsort", _nargsort, first)
-    to.function("sort_multi", sorting, "lexsort_indexer", _lexsort_indexer, first)
+    to.function("sort_multi", sorting, "lexsort_indexer", _lexsort_indexer)
     to.function("factorize", algorithms, "factorize", _factorize, first)
     to.function("group_keys", grouper, "_factorize_monotonic", _factorize_group_keys, first)
     to.function("factorize_array", algorithms, "factorize_array", _factorize_array, first)
-    to.function("unique", algorithms, "unique_with_mask", _unique_with_mask, first)
+    to.function("unique", algorithms, "unique_with_mask", _unique_with_mask, first, 1 << 17)
     to.function("value_counts", algorithms, "value_counts_arraylike", _value_counts, first)
     to.function("value_counts", algorithms, "value_counts_internal", _value_counts_sorted, first)
     to.function("join", merge, "get_join_indexers_non_unique", _join_indexers, (0, 1))
@@ -253,7 +271,7 @@ def _patch(to) -> None:
     to.method("isna", DatetimeLikeArrayMixin, "isna", _datetimelike_isna, first)
     to.property("isna", DatetimeLikeArrayMixin, "_hasna", _datetimelike_hasna, first)
     to.method("fillna", blocks.Block, "fillna", _block_fillna, first)
-    to.method("block_where", blocks.Block, "where", _block_where, first)
+    to.method("block_where", blocks.Block, "where", _block_where, first, ANY)
     to.method("series_where", NDFrame, "_where", _series_where)
     to.function("sum", nanops, "nansum", _nansum, first)
     to.function("mean", nanops, "nanmean", _nanmean, first)
@@ -264,12 +282,12 @@ def _patch(to) -> None:
     to.method("merge_keys", merge._MergeOperation, "_maybe_add_join_keys", _merge_add_keys, (2, 3))
     to.function("read_csv", readers, "_read_csv_parallel", _read_csv)
     to.function("read_csv_small", readers, "_can_parallelize_csv", _csv_small)
-    to.function("isin", algorithms, "isin", _isin, first)
+    to.function("isin", algorithms, "isin", _isin, first, ANY)
     to.function("isna", missing, "_isna_array", _isna_array, first)
     to.function("duplicated", algorithms, "duplicated", labels.duplicated, first)
-    to.method("duplicated", pd.DataFrame, "duplicated", labels.frame_duplicated, first)
-    to.function("rank", algorithms, "rank", _rank, first)
-    to.method("rank", NDFrame, "rank", _series_rank, first)
+    to.method("duplicated", pd.DataFrame, "duplicated", labels.frame_duplicated, first, ANY)
+    to.function("rank", algorithms, "rank", _rank, first, ANY)
+    to.method("rank", NDFrame, "rank", _series_rank, first, ANY)
     to.function("median", nanops, "nanmedian", _nanmedian, first)
     to.function("quantile", quantile, "_nanquantile", _nanquantile, first)
     to.function("text_dates", datetimes, "_maybe_cache", dates.maybe_cache, first, dates.LEAST)
@@ -278,18 +296,20 @@ def _patch(to) -> None:
     to.function("searchsorted", algorithms, "searchsorted", _searchsorted, (1,))
     to.function("accumulate", nanops, "na_accum_func", _na_accum_func, first)
     to.function("diff", algorithms, "diff", _diff, first)
-    to.method("round_times", TimelikeOps, "_round", _round_times, first)
-    to.function("float_to_int", astype, "astype_float_to_int_nansafe", _float_to_int, first)
+    to.method("round_times", TimelikeOps, "_round", _round_times, first, ANY)
+    to.function("float_to_int", astype, "astype_float_to_int_nansafe", _float_to_int, first, ANY)
     to.function("var", nanops, "nanvar", _nanvar, first)
     to.function("std", nanops, "nanstd", _nanstd, first)
-    to.function("corr", algos, "nancorr", _nancorr, first)
+    to.function("corr", algos, "nancorr", _nancorr)
     to.function("date_field", fields, "get_date_field", _date_field, first)
     to.method("date_column", accessors.Properties, "_delegate_property_get", _date_column, first)
     to.function("to_period", vectorized, "dt64arr_to_periodarr", _to_period, first)
     to.function("range_indexer", lib, "is_range_indexer", _is_range_indexer, first)
     for how in ("sum", "mean", "var", "min", "max"):
         to.function(f"rolling_{how}", aggregations, f"roll_{how}", _roll(how), first)
-    to.method("rolling", rolling.BaseWindow, "_apply", _rolling_apply, first)
+    to.method("rolling", rolling.BaseWindow, "_apply", _rolling_apply)
+    to.function("date_steps", pd.core.arrays.datetimes, "_generate_range", dates.generate_range)
+    to.method("time_bins", resample.TimeGrouper, "_get_time_bins", dates.time_bins)
     to.method("window_bounds", FixedWindowIndexer, "get_window_bounds", _window_bounds, "num_values")
     to.method("str_isna", pd.arrays.StringArray, "isna", _str_isna, first, text.LEAST)
     to.method("value_counts", pd.arrays.StringArray, "value_counts", _str_value_counts, first)
@@ -314,17 +334,53 @@ def _patch(to) -> None:
     to.function("group_index", sorting, "get_group_index", labels.group_index, first)
     to.function("group_index", sorting, "compress_group_index", labels.compress_group_index, first)
     to.function("group_sorter", sorting, "get_group_index_sorter", labels.group_sorter, first)
-    to.method("cumcount", GroupBy, "_cumcount_array", labels.cumcount, first)
-    to.method("group_ends", GroupByIndexingMixin, "_make_mask_from_positional_indexer", labels.group_ends, first)
-    to.method("group_nunique", generic.SeriesGroupBy, "nunique", labels.group_nunique, first)
+    to.method("cumcount", GroupBy, "_cumcount_array", labels.cumcount, first, ANY)
+    to.method("group_ends", GroupByIndexingMixin, "_make_mask_from_positional_indexer", labels.group_ends, first, ANY)
+    to.method("group_nunique", generic.SeriesGroupBy, "nunique", labels.group_nunique, first, ANY)
     to.method("group_size", ops.BaseGrouper, "size", _group_size, first)
     to.method("group_count", GroupBy, "count", _group_count, first)
-    to.method("filter", managers.SingleBlockManager, "get_rows_with_mask", _rows_with_mask, (1,))
+    to.method("filter", managers.SingleBlockManager, "get_rows_with_mask", _rows_with_mask, (1,), ANY)
     to.method("sort_series", pd.Series, "sort_values", _series_sort_values, first)
-    to.method("filter_frame", pd.DataFrame, "_getitem_bool_array", _frame_rows_with_mask, first)
-    to.method("loc_mask", indexing._LocationIndexer, "_getbool_axis", _loc_mask, (1,))
+    to.method("filter_frame", pd.DataFrame, "_getitem_bool_array", _frame_rows_with_mask, first, ANY)
+    to.method("loc_mask", indexing._LocationIndexer, "_getbool_axis", _loc_mask, (1,), ANY)
     to.method("copy", NDFrame, "copy", _copy, first)
-    to.method("dropna", pd.DataFrame, "dropna", _dropna, first)
+    to.method("dropna", pd.DataFrame, "dropna", _dropna, first, ANY)
+    to.function("get_grouper", grouper, "get_grouper", groups.get_grouper)
+    to.cached("group_codes", grouper.Grouping, "_codes_and_uniques", groups.codes_and_uniques)
+    to.cached("group_ids", ops.BaseGrouper, "result_index_and_ids", groups.index_and_ids)
+    to.cached("group_ids", ops.BinGrouper, "result_index_and_ids", groups.bin_index_and_ids)
+    to.method("group_values", GroupBy, "_cython_agg_general", groups.aggregate)
+    to.method("named_method", Apply, "apply_str", groups.apply_str)
+    to.method("group_counts", GroupBy, "size", groups.size)
+    to.method("group_counts", GroupBy, "count", groups.count)
+    to.method("group_several", generic.SeriesGroupBy, "_aggregate_multiple_funcs", groups.aggregate_several)
+    to.method("group_columns", generic.DataFrameGroupBy, "aggregate", groups.aggregate_columns)
+    to.set(generic.DataFrameGroupBy, "agg", generic.DataFrameGroupBy.__dict__["aggregate"])  # two names of one method
+    to.method("reduce_frame", pd.DataFrame, "_reduce", totals.reduce_frame)
+    to.method("isna_frame", pd.DataFrame, "isna", totals.isna_frame)
+    to.function("sum_small", nanops, "nansum", totals.total)
+    to.function("mean_small", nanops, "nanmean", totals.mean)
+    to.function("min_small", nanops, "nanmin", totals.least)
+    to.function("max_small", nanops, "nanmax", totals.most)
+    to.function("var_small", nanops, "nanvar", totals.variance)
+    to.function("std_small", nanops, "nanstd", totals.deviation)
+    to.function("median_small", nanops, "nanmedian", totals.median)
+    to.method("fillna_small", managers.BaseBlockManager, "fillna", totals.fillna)
+    to.method("arithmetic", pd.Series, "_arith_method", arith.series_arithmetic)
+    to.method("arithmetic", pd.DataFrame, "_arith_method", arith.frame_arithmetic)
+    to.method("shift_small", NDFrame, "shift", arith.shift)
+    to.method("shift_small", pd.DataFrame, "shift", arith.shift)
+    to.method("astype_small", NDFrame, "astype", arith.astype)
+    to.method("accumulate_small", NDFrame, "_accum_func", arith.accumulate)
+    to.method("compare", pd.Series, "_cmp_method", arith.series_compare)
+    to.method("compare", pd.DataFrame, "_cmp_method", arith.frame_compare)
+    to.method("logic", pd.Series, "_logical_method", arith.series_logic)
+    to.method("describe", NDFrame, "describe", direct.describe)
+    to.function("pivot_table", pivot, "pivot_table", direct.pivot_table)
+    to.function("crosstab", pivot, "crosstab", direct.crosstab)
+    to.function("cut", tile, "_bins_to_cuts", direct.bins_to_cuts)
+    to.function("get_dummies", encoding, "get_dummies", direct.get_dummies)
+    to.function("value_counts_direct", algorithms, "value_counts_internal", direct.value_counts)
 
 
 def _patch_fast(to) -> None:
@@ -464,7 +520,7 @@ def _watch_writes(to, managers, Block):
 # ---------------------------------------------------------------------------
 def _sort_key(x):
     """x as an 8-byte key array with the order of x; strings become their rank."""
-    objects = _objects(x)
+    objects = _objects(x, ANY)
     if objects is None:
         return _key_array(x)
     found = kernels.factorize_objects(objects, True)
@@ -538,7 +594,7 @@ def _series_sort_values(
 def _lexsort_indexer(keys, orders=None, na_position="last", key=None, codes_given=False):
     if key is not None or codes_given or na_position not in ("last", "first"):
         return NotImplemented
-    if not len(keys) or len(keys[0]) < MIN_ELEMENTS:
+    if not len(keys) or not len(keys[0]):
         return NotImplemented
     if orders is None or isinstance(orders, (bool, np.bool_)):
         orders = [orders is None or bool(orders)] * len(keys)
@@ -771,7 +827,7 @@ def _isin(comps, values):
         values = values._values
     if type(values) in (set, frozenset, tuple):
         values = list(values)
-    if type(comps) is not np.ndarray or comps.size < MIN_ELEMENTS or comps.ndim != 1:
+    if type(comps) is not np.ndarray or comps.ndim != 1:
         return NotImplemented
     if type(values) not in (list, np.ndarray) or not len(values):
         return NotImplemented
@@ -805,7 +861,7 @@ def _isin(comps, values):
 def _rank(values, axis=0, method="average", na_option="keep", ascending=True, pct=False, mask=None):
     if mask is not None or na_option != "keep" or not isinstance(ascending, (bool, np.bool_)):
         return NotImplemented
-    if not hasattr(values, "ndim") or values.size < MIN_ELEMENTS:
+    if not hasattr(values, "ndim"):
         return NotImplemented
 
     def one(column):
@@ -815,7 +871,7 @@ def _rank(values, axis=0, method="average", na_option="keep", ascending=True, pc
     if values.ndim == 1:
         result = one(values)
         return NotImplemented if result is None else result
-    if not _is_plain(values) or axis != 0 or values.dtype.kind not in "iuf" or len(values) < MIN_ELEMENTS:
+    if not _is_plain(values) or axis != 0 or values.dtype.kind not in "iuf" or not values.size:
         return NotImplemented
     if _key_array(values[:, 0]) is None:
         return NotImplemented
@@ -1003,7 +1059,7 @@ def _take_nd(arr, indexer, axis, fill_value, allow_fill):
     if arr.dtype.kind not in "iufbMmO" or arr.dtype.itemsize > 8 or arr.ndim not in (1, 2) or not arr.size:
         return NotImplemented
     others = arr.size // arr.shape[axis]
-    if others * indexer.size < MIN_ELEMENTS:
+    if others * indexer.size < 2 * MIN_ELEMENTS:
         return NotImplemented
     if arr.ndim == 2 and others == 1:
         # A single column, whichever way round it is stored.
@@ -1091,7 +1147,7 @@ def _manager_reindex(
 def _rows_with_mask(self, indexer):
     block = self._block
     values = block.values
-    if not _is_plain(indexer) or indexer.dtype != bool or not _hashable(values, "fiu"):
+    if not _is_plain(indexer) or indexer.dtype != bool or not _hashable(values, "fiu", ANY):
         return NotImplemented
     if indexer.shape != values.shape or indexer.all():
         return NotImplemented
@@ -1143,7 +1199,7 @@ def _frame_rows_with_mask(self, key):
         key = key._values
     if not _is_plain(key) or key.dtype != bool or key.shape != (len(self),):
         return NotImplemented
-    if key.size < MIN_ELEMENTS or key.all():
+    if key.all():
         return NotImplemented
     return _rows_kept(self, key)
 
@@ -1174,7 +1230,7 @@ def _loc_mask(self, key, axis):
         if key.index is not frame.index and not key.index.equals(frame.index):
             return NotImplemented
         key = key._values
-    if not _is_plain(key) or key.dtype != bool or key.shape != (len(frame),) or key.size < MIN_ELEMENTS or key.all():
+    if not _is_plain(key) or key.dtype != bool or key.shape != (len(frame),) or key.all():
         return NotImplemented
     return _rows_kept(frame, key)
 
@@ -1184,10 +1240,12 @@ def _missing(values):
     if _is_plain(values):
         if values.dtype.kind in "iub":
             return np.zeros(values.shape, dtype=bool)
+        if values.dtype.kind == "f" and values.size < _LEAST_ISNA:
+            return values != values
         found = _isna_array(values)
         if found is not NotImplemented:
             return found
-    texts = _objects(values)
+    texts = _objects(values, ANY)
     found = None if texts is None else kernels.str_isna(texts)
     return pd.isna(values) if found is None else found
 
@@ -1557,7 +1615,7 @@ def _block_where(self, other, cond):
     values = self.values
     if not _is_plain(values) or values.dtype.kind not in "fiu" or values.dtype.itemsize != 8:
         return NotImplemented
-    if values.size < MIN_ELEMENTS or type(cond) is not np.ndarray or cond.dtype != np.bool_:
+    if type(cond) is not np.ndarray or cond.dtype != np.bool_:
         return NotImplemented
     if isinstance(other, (pd.Index, pd.Series, pd.DataFrame)):
         return NotImplemented
@@ -1596,7 +1654,7 @@ def _block_where(self, other, cond):
 def _shift(values, periods, fill_value):
     if not _is_plain(values) or values.dtype.kind not in "biufcmM" or values.size < MIN_ELEMENTS:
         return NotImplemented
-    if values.ndim not in (1, 2) or not values.flags.forc or periods == 0:
+    if values.ndim not in (1, 2) or not values.flags.forc or periods == 0 or not isinstance(periods, (int, np.integer)):
         return NotImplemented
     if values.ndim == 2 and values.flags.c_contiguous and values.shape[1] < 4096:
         return NotImplemented  # many short rows
@@ -1619,9 +1677,9 @@ def _block_shift(self, periods, fill_value=None):
     pads every large block with NaN, so the exposed places already hold the
     fill. The view shares the block's references, so copy-on-write applies."""
     values = self.values
-    if type(values) is not np.ndarray or values.dtype != np.float64 or values.size < 1 << 15:
+    if type(values) is not np.ndarray or values.dtype != np.float64:
         return NotImplemented
-    if not -8 <= periods <= 8 or not np.isscalar(fill_value) and fill_value is not None:
+    if not isinstance(periods, (int, np.integer)) or not -8 <= periods <= 8 or not np.isscalar(fill_value) and fill_value is not None:
         return NotImplemented
     fill = self._standardize_fill_value(fill_value)
     if type(fill) is not float or fill == fill or np.float64(fill).view(np.int64) != _NAN_BITS:
@@ -1878,9 +1936,12 @@ def _searchsorted(arr, value, side="left", sorter=None):
     return kernels.place_among(value, arr, side == "right")
 
 
+_LEAST_ISNA = 6 * MIN_ELEMENTS  # numpy is as fast on fewer float64 values
+
+
 def _isna_array(values):
     """NaN / NaT mask of a plain float or datetime array in one parallel pass."""
-    if not _is_plain(values) or values.size < MIN_ELEMENTS:
+    if not _is_plain(values) or values.size < (_LEAST_ISNA if values.dtype.char == "d" else MIN_ELEMENTS):
         return NotImplemented
     if not (values.flags.c_contiguous or values.flags.f_contiguous):
         return NotImplemented
@@ -1892,7 +1953,7 @@ def _isna_array(values):
 
 def _float_to_int(values, dtype, copy):
     """float -> int of the same width in one pass that also checks finiteness."""
-    if not _is_plain(values) or values.size < MIN_ELEMENTS or not values.flags.forc:
+    if not _is_plain(values) or not values.flags.forc:
         return NotImplemented
     if not isinstance(dtype, np.dtype) or dtype.kind != "i" or not dtype.isnative:
         return NotImplemented
@@ -1908,7 +1969,7 @@ def _round_times(self, freq, mode, ambiguous, nonexistent):
     from pandas._libs.tslibs.timedeltas import get_unit_for_round
 
     values = self._ndarray
-    if not _is_plain(values) or values.dtype.kind not in "mM" or values.size < MIN_ELEMENTS:
+    if not _is_plain(values) or values.dtype.kind not in "mM":
         return NotImplemented
     if getattr(self.dtype, "tz", None) is not None or not values.flags.forc:
         return NotImplemented  # pandas rounds the naive times, which comes back here
@@ -1979,14 +2040,18 @@ def _nanstd(values, *, axis=None, skipna=True, ddof=1, mask=None):
 
 
 def _nancorr(mat, cov=False, minp=None):
-    if not _is_plain(mat) or mat.dtype != np.float64 or mat.ndim != 2 or mat.size < MIN_ELEMENTS:
+    if not _is_plain(mat) or mat.dtype != np.float64 or mat.ndim != 2 or not mat.size or type(cov) is not bool:
         return NotImplemented
-    rows = len(mat)
-    if rows < max(2, minp or 1):
-        return NotImplemented
-    moments = kernels.comoments(np.ascontiguousarray(mat.T))
-    if moments is None:
-        return NotImplemented  # missing or infinite values
+    rows, least = len(mat), 1 if minp is None else int(minp)
+    moments = kernels.comoments(np.ascontiguousarray(mat.T)) if mat.size >= MIN_ELEMENTS and rows >= max(2, least) else None
+    if moments is None:  # few values, or missing or infinite ones
+        columns = mat.shape[1]
+        if columns * (columns + 1) // 2 < 2 * max(8, 65536 // rows):  # one thread: no gain where a row has only some values
+            there = np.isfinite(mat)
+            count = np.count_nonzero(there)
+            if count < mat.size and count != columns * np.count_nonzero(there.all(axis=1)):
+                return NotImplemented
+        return kernels.correlations(mat, cov, least)
     if cov:
         return moments / (rows - 1)
     scale = np.sqrt(np.diagonal(moments))
@@ -2014,55 +2079,81 @@ def _roll(how):
 
 
 def _rolling_apply(self, func, name, numeric_only=False, numba_args=(), **kwargs):
-    """Series.rolling(int) aggregations over fixed windows, straight from the
-    values: no bound arrays, no infinity scan, no result copy."""
-    from pandas.api.types import is_integer
-    from pandas.core.indexers.objects import BaseIndexer
-    from pandas.core.window.rolling import Rolling
-    from pandas._libs.window import aggregations
+    """rolling(int), expanding and ewm aggregations straight from the values:
+    no bound arrays, no infinity scan, no result copy."""
+    kind, obj = type(self), self._selected_obj
+    if kind not in (Rolling, Expanding, ExponentialMovingWindow) or numba_args or kwargs:
+        return NotImplemented
+    if self.method != "single" or self.on is not None:
+        return NotImplemented
+    if type(numeric_only) is not bool or self.step not in (None, 1):
+        return NotImplemented
+    n = len(obj)
+    if type(obj) is pd.Series and groups.is_numbers(obj._values):
+        blocks = [obj._values]
+    elif type(obj) is pd.DataFrame and type(obj._mgr) is BlockManager and obj._mgr.blocks:
+        blocks = [block.values for block in obj._mgr.blocks]
+        if not all(groups.is_numbers(values) for values in blocks):
+            return NotImplemented
+    else:
+        return NotImplemented
+    if kind is ExponentialMovingWindow:
+        work = _ewm_of(self, func, name)
+    else:
+        work = _rolling_of(self, func, name, n if kind is Expanding else self.window)
+    if not n or work is None:
+        return NotImplemented
+    results = [work(np.ascontiguousarray(values, dtype=np.float64)) for values in blocks]
+    if type(obj) is pd.Series:
+        return build.series_of(results[0], obj.index, obj._name)
+    manager = obj._mgr
+    columns = manager.axes[0]
+    return build.frame_like(manager, results, [columns.take(np.arange(len(columns))), manager.axes[1]])
 
-    if type(self) is not Rolling or numba_args or kwargs or self.method != "single" or self.on is not None:
-        return NotImplemented
-    window, obj = self.window, self._selected_obj
+
+def _rolling_of(self, func, name, window):
+    """A function of values for an aggregation of fixed windows, or None."""
     if isinstance(window, BaseIndexer) or not is_integer(window) or self._win_freq_i8 is not None:
-        return NotImplemented
-    if obj.ndim != 1 or self.step not in (None, 1):
-        return NotImplemented
-    values = obj._values
-    if not _is_plain(values) or values.dtype != np.float64 or values.ndim != 1 or len(values) < MIN_ELEMENTS:
-        return NotImplemented
+        return None
     ddof = 1
     if name in ("sum", "mean", "min", "max"):
         if func is not getattr(aggregations, "roll_" + name):
-            return NotImplemented
+            return None
     elif name == "var":
         if type(func) is not functools.partial or func.func is not aggregations.roll_var or func.args:
-            return NotImplemented
+            return None
         if set(func.keywords) != {"ddof"}:
-            return NotImplemented
+            return None
         ddof = func.keywords["ddof"]
     elif name == "std":
         code, cells = getattr(func, "__code__", None), getattr(func, "__closure__", None) or ()
         found = dict(zip(code.co_freevars, (c.cell_contents for c in cells))) if code is not None else {}
         if func.__name__ != "zsqrt_func" or set(found) != {"ddof", "window_func"}:
-            return NotImplemented
+            return None
         if found["window_func"] is not aggregations.roll_var:
-            return NotImplemented
+            return None
         ddof = found["ddof"]
     else:
-        return NotImplemented
+        return None
     if not is_integer(ddof):
-        return NotImplemented
+        return None
     window = int(window)
     minp = window if self.min_periods is None else int(self.min_periods)
     offset = (window - 1) // 2 if self.center else 0
     start = offset - (self.closed in ("left", "both"))
     end = offset - (self.closed in ("left", "neither"))
-    how = "var" if name == "std" else name
-    result = kernels.roll_fixed(how, np.ascontiguousarray(values), window, start, end, minp, int(ddof))
-    if name == "std":
-        np.sqrt(result, out=result)
-    return obj._constructor(result, index=obj.index, name=obj.name, copy=False)
+    return lambda values: kernels.roll_fixed(name, values, window, start, end, minp, int(ddof))
+
+
+def _ewm_of(self, func, name):
+    """A function of values for ewm(...).mean() or sum(), or None."""
+    if type(func) is not functools.partial or func.func is not aggregations.ewm or func.args:
+        return None
+    options = func.keywords
+    if set(options) != {"com", "adjust", "ignore_na", "deltas", "normalize"} or options["deltas"] is not None:
+        return None
+    com, minp = float(options["com"]), int(self.min_periods)
+    return lambda values: kernels.ewm(values, com, minp, bool(options["adjust"]), bool(options["ignore_na"]), bool(options["normalize"]))
 
 
 def _window_bounds(self, num_values=0, min_periods=None, center=None, closed=None, step=None):
@@ -2328,8 +2419,10 @@ def _csv_frame(filepath, kwds):
     """The file as pandas reads it, or None when the scanner does not take it."""
     if not _csv_options_ok(kwds):
         return None
-    text_dtype = pd.Series(["a"]).dtype
-    if not isinstance(text_dtype, pd.StringDtype) or text_dtype.storage != "python":
+    if not using_string_dtype():
+        return None
+    text_dtype = pd.StringDtype(na_value=np.nan)  # what pandas infers for text
+    if text_dtype.storage != "python":
         return None
     found = kernels.scan_csv(filepath, kwds.get("delimiter", ","), _FAST)
     if isinstance(found, str):
@@ -2345,13 +2438,13 @@ def _csv_frame(filepath, kwds):
             return FastStringArray(*c, text_dtype)
         return array_type._simple_new(c, text_dtype) if c.dtype == object else c
 
-    data = {name: text(c) for name, c in zip(names, columns)}
-    return pd.DataFrame(data, columns=pd.Index(names), copy=False)
+    if not columns:
+        return None
+    return build.frame_of_arrays([text(c) for c in columns], pd.RangeIndex(len(columns[0])), pd.Index(names))
 
 
 # A small file read by _csv_small, for the _read_csv that follows: (kwds, frame).
 _csv_ready = threading.local()
-_CSV_SMALL = 64 * 1024
 
 
 def _read_csv(filepath, kwds, n_workers):
@@ -2386,7 +2479,7 @@ def _csv_small(filepath_or_buffer, kwds):
         return NotImplemented
     if kwds.get("engine") not in ("c", None) or kwds.get("iterator") or kwds.get("chunksize") is not None:
         return NotImplemented
-    if not kwds.get("low_memory", True) or not _CSV_SMALL <= size < getattr(readers, "_PARALLEL_READ_MIN_BYTES", 0):
+    if not kwds.get("low_memory", True) or not size < getattr(readers, "_PARALLEL_READ_MIN_BYTES", 0):
         return NotImplemented
     frame = _csv_frame(filepath, kwds)
     if frame is None:

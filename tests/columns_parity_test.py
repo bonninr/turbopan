@@ -63,23 +63,23 @@ case("describe dates", lambda: dates.describe(), exact=APPROX)
 # --- bins ------------------------------------------------------------------
 edges = [-2, -1.0, 0, 0.5, 1, 2.5]
 for name in ("f", "fn", "few", "inf", "zeros"):
-    case(f"cut {name}", lambda name=name: pd.cut(df[name], edges), "searchsorted")
-    case(f"cut left {name}", lambda name=name: pd.cut(df[name], edges, right=False, labels=False), "searchsorted")
-    case(f"cut labels {name}", lambda name=name: pd.cut(df[name], edges, labels=list("abcde")), "searchsorted")
+    case(f"cut {name}", lambda name=name: pd.cut(df[name], edges), "cut")
+    case(f"cut left {name}", lambda name=name: pd.cut(df[name], edges, right=False, labels=False), "cut")
+    case(f"cut labels {name}", lambda name=name: pd.cut(df[name], edges, labels=list("abcde")), "cut")
 for name in ("small", "i"):
-    case(f"cut ints {name}", lambda name=name: pd.cut(df[name], [-1, 12, 18, 35, 60, 100]), "searchsorted")
-    case(f"cut left ints {name}", lambda name=name: pd.cut(df[name], [0, 12, 18, 35, 60, 90], right=False, include_lowest=True), "searchsorted")
-    case(f"cut float edges {name}", lambda name=name: pd.cut(df[name], [-1, 12.5, 18, np.inf]), "searchsorted")
+    case(f"cut ints {name}", lambda name=name: pd.cut(df[name], [-1, 12, 18, 35, 60, 100]), "cut")
+    case(f"cut left ints {name}", lambda name=name: pd.cut(df[name], [0, 12, 18, 35, 60, 90], right=False, include_lowest=True), "cut")
+    case(f"cut float edges {name}", lambda name=name: pd.cut(df[name], [-1, 12.5, 18, np.inf]), "cut")
 case("cut many", lambda: pd.cut(df["f"], np.linspace(-3, 3, 200)), "searchsorted")
-case("cut count", lambda: pd.cut(df["f"], 10, retbins=True), "searchsorted")
-case("cut infinite", lambda: pd.cut(df["fn"], [-np.inf, 0, np.inf]), "searchsorted")
+case("cut count", lambda: pd.cut(df["f"], 10, retbins=True), "cut")
+case("cut infinite", lambda: pd.cut(df["fn"], [-np.inf, 0, np.inf]), "cut")
 case("cut unsorted", lambda: pd.cut(df["f"], [0, 1, 0.5]))
 case("cut same edges", lambda: pd.cut(df["f"], [0, 1, 1, 2]))
 case("cut drop", lambda: pd.cut(df["f"], [0, 1, 1, 2], duplicates="drop"))
 case("cut dates", lambda: pd.cut(dates["tn"], pd.to_datetime(["2012-02-01", "2020-01-01", "2030-01-01"])))
-case("qcut", lambda: pd.qcut(df["f"], 10), "quantile", "searchsorted")
-case("qcut nan", lambda: pd.qcut(df["fn"], [0, 0.1, 0.5, 1], labels=False), "quantile", "searchsorted")
-case("qcut few", lambda: pd.qcut(df["few"], 5, duplicates="drop"), "searchsorted")
+case("qcut", lambda: pd.qcut(df["f"], 10), "quantile", "cut")
+case("qcut nan", lambda: pd.qcut(df["fn"], [0, 0.1, 0.5, 1], labels=False), "quantile", "cut")
+case("qcut few", lambda: pd.qcut(df["few"], 5, duplicates="drop"), "cut")
 for side in ("left", "right"):
     for bounds in (np.arange(-3.0, 3), np.array([0.0]), np.array([-0.0, 0.0, 0.5]), np.sort(f[:5000]), np.array([-np.inf, 0, np.inf])):
         for name in ("f", "fn", "inf", "none", "zeros"):

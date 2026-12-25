@@ -8,6 +8,8 @@ from ._core import kernels
 
 #: Calls touching fewer elements than this go to pandas.
 MIN_ELEMENTS = 50_000
+#: ... unless their steps are fewer than those of pandas from the first row on.
+ANY = 1
 
 NAT = np.iinfo(np.int64).min
 
@@ -56,11 +58,11 @@ def is_nan(x) -> bool:
     return isinstance(x, float) and x != x
 
 
-def hashable(values, kinds="fi") -> bool:
+def hashable(values, kinds="fi", least=MIN_ELEMENTS) -> bool:
     return (
         is_plain(values)
         and values.ndim == 1
-        and values.size >= MIN_ELEMENTS
+        and values.size >= least
         and values.dtype.itemsize == 8
         and values.dtype.kind in kinds
     )
