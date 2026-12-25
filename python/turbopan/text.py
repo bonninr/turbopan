@@ -475,12 +475,24 @@ def extract(self, pat, flags=0, expand=True):
     return _frame(orig, *found[:1], labels, found[1], lambda rows: original["extract"](rows.str, pat, flags, True))
 
 
+_SPECIAL = frozenset(".^$*+?{}[]\\|()")
+
+
+def literal(pat, regex):
+    """Whether str.split takes `pat` as it stands."""
+    if type(pat) is not str or not pat or not pat.isascii():
+        return False
+    if regex is False or (regex is None and len(pat) == 1):
+        return True
+    return _SPECIAL.isdisjoint(pat)
+
+
 def split(self, pat=None, *, n=-1, expand=False, regex=None):
     """Series.str.split into a frame, at a text or at whitespace."""
     orig = self._orig
-    if type(orig) is not pd.Series or expand is not True or type(n) is not int or regex not in (None, False):
+    if type(orig) is not pd.Series or expand is not True or type(n) is not int or n < -1 or regex not in (None, False, True):
         return NotImplemented
-    if pat is not None and (not _ascii(pat) or not pat or (len(pat) > 1 and regex is None)):
+    if regex is True if pat is None else not literal(pat, regex):
         return NotImplemented
     texts = _texts(orig.array)
     if texts is None:

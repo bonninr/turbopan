@@ -25,7 +25,6 @@ import inspect
 import operator
 import os
 import sys
-import threading
 import types
 import warnings
 import weakref
@@ -33,7 +32,6 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pandas as pd
-from pandas._config import using_string_dtype
 from pandas._libs.lib import no_default
 from pandas._libs.window import aggregations
 from pandas.api.types import is_integer
@@ -44,7 +42,7 @@ from pandas.core.window.expanding import Expanding
 from pandas.core.window.rolling import Rolling
 
 from ._core import kernels
-from . import arith, build, dates, direct, fast_frames, fast_numbers, groups, labels, memory, packs, steps, text, totals
+from . import arith, build, dates, direct, fast_frames, fast_numbers, files, groups, labels, lists, memory, numbers, packs, steps, text, totals
 from .arrays import ANY, MIN_ELEMENTS, NAT
 from .arrays import box_like as _box_like
 from .arrays import factorize_objects as _factorize_objects
@@ -149,6 +147,9 @@ class _Patches:
     def classmethod(self, name, cls, attr, native, sized=(), least=None):
         self.set(cls, attr, classmethod(_accelerate(name, native, cls.__dict__[attr].__func__, sized, least)))
 
+    def static(self, name, cls, attr, native, sized=(), least=None):
+        self.set(cls, attr, staticmethod(_accelerate(name, native, cls.__dict__[attr].__func__, sized, least)))
+
     def property(self, name, cls, attr, native, sized=(), least=None):
         self.set(cls, attr, property(_accelerate(name, native, cls.__dict__[attr].fget, sized, least)))
 
@@ -237,7 +238,6 @@ def _patch(to) -> None:
     from pandas.core.reshape import encoding, merge, pivot, tile
     from pandas.core.strings.accessor import StringMethods
     from pandas.core.strings.object_array import ObjectStringArrayMixin
-    from pandas.core.tools import datetimes
     from pandas.core.window import rolling
     from pandas.io.parsers import readers
 
@@ -290,8 +290,6 @@ def _patch(to) -> None:
     to.method("rank", NDFrame, "rank", _series_rank, first, ANY)
     to.function("median", nanops, "nanmedian", _nanmedian, first)
     to.function("quantile", quantile, "_nanquantile", _nanquantile, first)
-    to.function("text_dates", datetimes, "_maybe_cache", dates.maybe_cache, first, dates.LEAST)
-    to.function("text_dates", datetimes, "array_strptime", dates.array_strptime, first, dates.LEAST)
     to.method("date_texts", pd.arrays.DatetimeArray, "_format_native_types", dates.format_dates, first, dates.LEAST)
     to.function("searchsorted", algorithms, "searchsorted", _searchsorted, (1,))
     to.function("accumulate", nanops, "na_accum_func", _na_accum_func, first)
@@ -326,6 +324,8 @@ def _patch(to) -> None:
     for attr, native in (("extract", text.extract), ("split", text.split)):
         text.original[attr] = getattr(StringMethods, attr)
         to.method(f"str_{attr}", StringMethods, attr, native, first, text.LEAST)
+    for module in (lists, numbers, files, dates):
+        module.patch(to)
     to.method("str_startswith", ObjectStringArrayMixin, "_str_startswith", _str_affix(1), first, text.LEAST)
     to.method("str_endswith", ObjectStringArrayMixin, "_str_endswith", _str_affix(2), first, text.LEAST)
     to.method("ufunc", NDFrame, "__array_ufunc__", _array_ufunc, first)
@@ -2364,128 +2364,9 @@ def _str_map(self, f, na_value=pd.api.extensions.no_default, dtype=None, convert
 # CSV
 # ---------------------------------------------------------------------------
 
-# The options the scanner implements; any other value takes the pandas path.
-_CSV_DEFAULTS = {
-    "header": ("infer", 0),
-    "names": (None,),
-    "index_col": (None, False),
-    "usecols": (None,),
-    "dtype": (None,),
-    "converters": (None,),
-    "true_values": (None,),
-    "false_values": (None,),
-    "skipinitialspace": (False,),
-    "skiprows": (None, 0),
-    "skipfooter": (0,),
-    "nrows": (None,),
-    "na_values": (None,),
-    "keep_default_na": (True,),
-    "na_filter": (True,),
-    "skip_blank_lines": (True,),
-    "parse_dates": (False, None),
-    "date_format": (None,),
-    "thousands": (None,),
-    "decimal": (".",),
-    "lineterminator": (None,),
-    "quotechar": ('"',),
-    "quoting": (0,),
-    "doublequote": (True,),
-    "escapechar": (None,),
-    "comment": (None,),
-    "encoding": (None, "utf-8"),
-    "encoding_errors": ("strict",),
-    "dialect": (None,),
-    "float_precision": (None,),
-    "storage_options": (None,),
-    "dtype_backend": (pd.api.extensions.no_default,),
-}
-# Options without an effect on the result of a whole-file read.
-_CSV_IGNORED = frozenset(
-    "delimiter engine engine_specified dayfirst cache_dates iterator chunksize compression low_memory memory_map "
-    "on_bad_lines".split()
-)
-
-
-def _is_default(value, allowed) -> bool:
-    return any(value is a or (type(value) is type(a) and value == a) for a in allowed)
-
-
-def _csv_options_ok(kwds) -> bool:
-    for name, value in kwds.items():
-        if name not in _CSV_IGNORED and not (name in _CSV_DEFAULTS and _is_default(value, _CSV_DEFAULTS[name])):
-            return False
-    delimiter = kwds.get("delimiter", ",")
-    return type(delimiter) is str and len(delimiter) == 1 and delimiter.isascii()
-
-
-def _csv_frame(filepath, kwds):
-    """The file as pandas reads it, or None when the scanner does not take it."""
-    if not _csv_options_ok(kwds):
-        return None
-    if not using_string_dtype():
-        return None
-    text_dtype = pd.StringDtype(na_value=np.nan)  # what pandas infers for text
-    if text_dtype.storage != "python":
-        return None
-    found = kernels.scan_csv(filepath, kwds.get("delimiter", ","), _FAST)
-    if isinstance(found, str):
-        return None  # the reason
-    names, columns = found
-    names = [name or f"Unnamed: {i}" for i, name in enumerate(names)]
-    if len(set(names)) != len(names):
-        return None
-    array_type = text_dtype.construct_array_type()
-
-    def text(c):
-        if isinstance(c, tuple):
-            return FastStringArray(*c, text_dtype)
-        return array_type._simple_new(c, text_dtype) if c.dtype == object else c
-
-    if not columns:
-        return None
-    return build.frame_of_arrays([text(c) for c in columns], pd.RangeIndex(len(columns[0])), pd.Index(names))
-
-
-# A small file read by _csv_small, for the _read_csv that follows: (kwds, frame).
-_csv_ready = threading.local()
-
-
 def _read_csv(filepath, kwds, n_workers):
-    ready = getattr(_csv_ready, "frame", None)
-    _csv_ready.frame = None
-    if ready is not None and ready[0] is kwds:
-        return ready[1]
-    frame = _csv_frame(filepath, kwds)
-    return NotImplemented if frame is None else frame
+    return files.read(filepath, kwds, _FAST)
 
 
 def _csv_small(filepath_or_buffer, kwds):
-    """pandas reads a file below its parallel size one thread at a time. One
-    that the scanner takes is read here, with the checks that pandas makes for
-    a parallel read; pandas then asks _read_csv for the frame."""
-    from pandas.io.parsers import readers
-
-    _csv_ready.frame = None
-    if readers.is_file_like(filepath_or_buffer):
-        return NotImplemented
-    filepath = readers.stringify_path(filepath_or_buffer)
-    if type(filepath) is not str or "://" in filepath or not _csv_options_ok(kwds):
-        return NotImplemented
-    compression = kwds.get("compression", "infer")
-    if type(compression) is not str and compression is not None:
-        return NotImplemented
-    try:
-        if compression is not None and readers.infer_compression(filepath, compression) is not None:
-            return NotImplemented
-        size = os.path.getsize(filepath)
-    except (OSError, ValueError):
-        return NotImplemented
-    if kwds.get("engine") not in ("c", None) or kwds.get("iterator") or kwds.get("chunksize") is not None:
-        return NotImplemented
-    if not kwds.get("low_memory", True) or not size < getattr(readers, "_PARALLEL_READ_MIN_BYTES", 0):
-        return NotImplemented
-    frame = _csv_frame(filepath, kwds)
-    if frame is None:
-        return NotImplemented
-    _csv_ready.frame = (kwds, frame)
-    return True
+    return files.can_read(filepath_or_buffer, kwds, _FAST)

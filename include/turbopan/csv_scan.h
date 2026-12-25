@@ -15,7 +15,7 @@
 
 namespace turbopan::csv {
 
-enum class Type { Int64, Float64, Bool, Text };
+enum class Type { Int64, Float64, Bool, Text, None };  // None: left out
 
 // The rows of one part of a text column, as codes into ScannedColumn::strings.
 struct TextPart {
@@ -48,12 +48,24 @@ struct Scanned {
   std::shared_ptr<void> storage;  // owns the bytes the strings refer to
 };
 
+struct ScanOptions {
+  enum Way : std::uint8_t { Usual, Leave, AsText };  // AsText: texts, whatever they look like
+  bool header = true;    // false: the first line is a row, and the names are empty
+  std::int64_t skip = 0;  // lines before the first one that counts
+  std::vector<std::string> missing;  // spellings of missing values besides the usual ones, none of a number
+  std::vector<Way> columns;          // empty: Usual for all
+  bool flat = false;
+};
+
+// The fields of the first line that counts.
+bool scan_head(const std::string& path, char delimiter, std::int64_t skip, std::vector<std::string>& fields, std::string& why);
+
 // False, with the reason in `why`, when the file is not of the supported
 // shape. Missing values are the empty field and the usual spellings (NA, NaN,
 // null, None, ...).
 //
-// With `flat`, text columns come as flat_* buffers, which own their bytes,
+// With options.flat, text columns come as flat_* buffers, which own their bytes,
 // instead of strings; a text above 16 MiB fails.
-bool scan_file(const std::string& path, char delimiter, Scanned& out, std::string& why, bool flat = false);
+bool scan_file(const std::string& path, char delimiter, Scanned& out, std::string& why, const ScanOptions& options = {});
 
 }  // namespace turbopan::csv

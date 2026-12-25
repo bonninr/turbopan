@@ -149,11 +149,14 @@ TextNumber count_pieces(std::string at, std::int64_t most);
 
 // One part of a date's format: a character that must be there (0), or a field
 // by its strftime letter: Y (4 digits), y, m, d, H, I, M, S (2 digits), f (1 to
-// 6 digits), b and B (English month names) and p (AM or PM).
+// 6 digits), b and B (English month names), p (AM or PM) and z (Z, +HH:MM or
+// +HHMM: the time is given in UTC then).
 struct DatePart {
+  static constexpr int kAnyOffset = 1 << 20, kZulu = 1 << 21;
   char field = 0;
   char character = 0;
   bool one_digit = false;  // one digit will do where another is not next
+  int offset = kAnyOffset;  // z: the only one that is taken, in minutes, or kZulu for the letter
 };
 // Microseconds since 1970, kTextMissing for a text that means no date, and
 // kTextLeft for one that does not have this format.

@@ -8,9 +8,12 @@
 #include "csv_kernels.h"
 #include "gate.h"
 #include "label_kernels.h"
+#include "list_kernels.h"
 #include "memory_kernels.h"
+#include "number_kernels.h"
 #include "numpy_kernels.h"
 #include "object_kernels.h"
+#include "record_kernels.h"
 #include "scan_kernels.h"
 #include "small_steps.h"
 #include "stats_kernels.h"
@@ -34,6 +37,9 @@ PYBIND11_MODULE(_core, m) {
   turbopan_py::bind_object_kernels(kernels);
   turbopan_py::bind_stats_kernels(kernels);
   turbopan_py::bind_csv_kernels(kernels);
+  turbopan_py::bind_list_kernels(kernels);
+  turbopan_py::bind_number_kernels(kernels);
+  turbopan_py::bind_record_kernels(kernels);
   turbopan_py::bind_string_column_kernels(kernels);
   turbopan_py::bind_memory_kernels(kernels);
 }
