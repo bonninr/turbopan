@@ -68,6 +68,17 @@ def hashable(values, kinds="fi", least=MIN_ELEMENTS) -> bool:
     )
 
 
+def insert_missing(values, codes, uniques):
+    """uniques plus the missing value, at its place by first appearance."""
+    at = int(np.argmax(codes < 0))
+    position = int(codes[:at].max()) + 1 if at else 0
+    result = np.empty(len(uniques) + 1, dtype=uniques.dtype)
+    result[:position] = uniques[:position]
+    result[position] = values[at]
+    result[position + 1 :] = uniques[position:]
+    return result
+
+
 def factorize_objects(objects, sort, use_na_sentinel=True):
     """(codes, unique objects), or None."""
     found = kernels.factorize_objects(objects, sort)

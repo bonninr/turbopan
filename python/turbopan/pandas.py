@@ -42,11 +42,12 @@ from pandas.core.window.expanding import Expanding
 from pandas.core.window.rolling import Rolling
 
 from ._core import kernels
-from . import arith, build, dates, direct, fast_frames, fast_numbers, files, groups, labels, lists, memory, numbers, packs, records, steps, text, totals
+from . import arith, build, dates, direct, fast_frames, fast_numbers, files, groups, labels, lists, memory, numbers, packs, records, short_texts, steps, text, totals
 from .arrays import ANY, MIN_ELEMENTS, NAT
 from .arrays import box_like as _box_like
 from .arrays import factorize_objects as _factorize_objects
 from .arrays import hashable as _hashable
+from .arrays import insert_missing as _insert_missing
 from .arrays import is_nan as _is_nan
 from .arrays import is_plain as _is_plain
 from .arrays import key_array as _key_array
@@ -324,7 +325,7 @@ def _patch(to) -> None:
     for attr, native in (("extract", text.extract), ("split", text.split)):
         text.original[attr] = getattr(StringMethods, attr)
         to.method(f"str_{attr}", StringMethods, attr, native, first, text.LEAST)
-    for module in (lists, numbers, files, dates, records):
+    for module in (lists, numbers, files, dates, records, short_texts):
         module.patch(to)
     to.method("str_startswith", ObjectStringArrayMixin, "_str_startswith", _str_affix(1), first, text.LEAST)
     to.method("str_endswith", ObjectStringArrayMixin, "_str_endswith", _str_affix(2), first, text.LEAST)
@@ -611,17 +612,6 @@ def _lexsort_indexer(keys, orders=None, na_position="last", key=None, codes_give
 # ---------------------------------------------------------------------------
 # Hashing
 # ---------------------------------------------------------------------------
-def _insert_missing(values, codes, uniques):
-    """uniques plus the missing value, at its place by first appearance."""
-    at = int(np.argmax(codes < 0))
-    position = int(codes[:at].max()) + 1 if at else 0
-    result = np.empty(len(uniques) + 1, dtype=uniques.dtype)
-    result[:position] = uniques[:position]
-    result[position] = values[at]
-    result[position + 1 :] = uniques[position:]
-    return result
-
-
 def _factorize(values, sort=False, use_na_sentinel=True, size_hint=None):
     if type(values) is FastStringArray and values._codes is not None and sort and use_na_sentinel:
         return values._sorted_factorize()  # the ranks are the sorted codes: no hash pass

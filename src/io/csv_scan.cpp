@@ -403,7 +403,7 @@ void merge_text(ScannedColumn& column, std::vector<Buffer>& arena) {
 
   // How many of the sampled strings repeat? A merged string saves a Python
   // object, which costs several lookups.
-  bool merge = true;
+  bool merge = parts.size() > 1;  // a part by itself holds each string once, or hardly any twice
   std::size_t expected = total;
   if (parts.size() > 1) {
     std::vector<std::vector<u64>> found(parts.size());
@@ -905,6 +905,17 @@ struct Storage {
   std::vector<Chunk> chunks;
 };
 
+// The bytes of a small file, padded; an empty buffer when it cannot be read.
+Buffer padded_file(const std::filesystem::path& path, i64 size) {
+  std::ifstream file;
+  file.rdbuf()->pubsetbuf(nullptr, 0);
+  file.open(path, std::ios::binary);
+  Buffer copy(static_cast<std::size_t>(size + kPad));
+  if (!file.read(static_cast<char*>(copy.data()), size)) return Buffer();
+  std::memset(static_cast<char*>(copy.data()) + size, '\n', static_cast<std::size_t>(kPad));
+  return copy;
+}
+
 Buffer padded_copy(const char* data, i64 n) {
   Buffer copy(static_cast<std::size_t>(n + kPad));
   std::memcpy(copy.data(), data, static_cast<std::size_t>(n));
@@ -947,19 +958,26 @@ const char* read_head(Scan& head, bool small, std::vector<std::string>& names) {
 
 bool scan_head(const std::string& path, char delimiter, i64 skip, std::vector<std::string>& fields,
                std::vector<std::string>* second, std::string& why) {
-  constexpr i64 kBytes = 1 << 16;
   std::ifstream file(std::filesystem::path(std::u8string(path.begin(), path.end())), std::ios::binary);
-  std::string text(static_cast<std::size_t>(kBytes), '\0');
-  file.read(text.data(), kBytes);
-  const i64 size = file.gcount();
-  text.resize(static_cast<std::size_t>(size));
-  text.append(static_cast<std::size_t>(kPad), '\n');
-  const char* const end = text.data() + size;
-  const char* const start = skip_lines(text.data(), end, skip);
-  Scan head{start, end, delimiter};
-  const char* reason = start ? read_head(head, size < kBytes, fields) : "header";
+  const char* reason = "header";
+  for (const i64 most : {i64{1} << 12, i64{1} << 16}) {  // both lines mostly stand in the first page
+    std::string text(static_cast<std::size_t>(most + kPad), '\n');
+    file.clear();
+    file.seekg(0);
+    file.read(text.data(), most);
+    const i64 size = file.gcount();
+    std::fill(text.begin() + size, text.end(), '\n');
+    const char* const end = text.data() + size;
+    const char* const start = skip_lines(text.data(), end, skip);
+    Scan head{start, end, delimiter};
+    fields.clear();
+    if (second) second->clear();
+    reason = start ? read_head(head, size < most, fields) : "header";
+    const bool whole = !reason && (!second || !read_head(head, size < most, *second));
+    if (whole || size < most) break;
+    if (second) second->clear();
+  }
   if (reason) why = reason;
-  else if (second && read_head(head, size < kBytes, *second)) second->clear();
   return !reason;
 }
 
@@ -982,13 +1000,10 @@ bool scan_file(const std::string& path, char delimiter, Scanned& out, std::strin
   auto storage = std::make_shared<Storage>();
   const int blocks = static_cast<int>((size + kChunkBytes - 1) / kChunkBytes);
   std::vector<Counts> counts(static_cast<std::size_t>(blocks));
-  const char* text = storage->mapping.open(file, size);
-  if (!text) return fail("cannot read the file");
   const bool padded = size < 4 * kChunkBytes;  // the last chunk is followed by kPad readable bytes
-  if (padded) {
-    storage->tail = padded_copy(text, size);
-    text = static_cast<const char*>(storage->tail.data());
-  }
+  if (padded) storage->tail = padded_file(file, size);
+  const char* text = padded ? static_cast<const char*>(storage->tail.data()) : storage->mapping.open(file, size);
+  if (!text) return fail("cannot read the file");
   parallel_run(blocks, [&](int b) {
     const i64 lo = b * kChunkBytes;
     counts[static_cast<std::size_t>(b)] = count_bytes(text + lo, std::min(kChunkBytes, size - lo));

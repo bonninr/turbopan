@@ -6,6 +6,7 @@ Every function returns NotImplemented to leave the call to pandas.
 from __future__ import annotations
 
 import csv
+import functools
 import io
 import os
 import threading
@@ -335,6 +336,21 @@ def read(filepath, kwds, flat=False):
     return NotImplemented if made is None else made
 
 
+#: The functions of pandas that the ones below call.
+original: dict = {}
+
+
+@functools.lru_cache(maxsize=4)
+def _workers(pid):
+    return original["workers"]()
+
+
+def workers():
+    """readers._default_n_workers: how many processors there are is asked once
+    in each process, not for each file."""
+    return _workers(os.getpid()) if pd.get_option("mode.max_threads") is None else NotImplemented
+
+
 def can_read(filepath_or_buffer, kwds, flat=False):
     """readers._can_parallelize_csv: pandas reads small files, and those with
     options such as parse_dates, one thread at a time. A file that the scanner
@@ -511,5 +527,9 @@ def _one_by_one(first, blocks, places):
 
 def patch(to):
     from pandas.io.formats.csvs import CSVFormatter
+    from pandas.io.parsers import readers
 
+    original["workers"] = readers._default_n_workers
+    _workers.cache_clear()
+    to.function("read_csv_small", readers, "_default_n_workers", workers)
     to.method("to_csv", CSVFormatter, "save", save)
