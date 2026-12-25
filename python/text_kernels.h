@@ -105,13 +105,17 @@ inline py::object text_numbers(const py::array& values, const std::function<algo
 }
 
 // Pairs of a field ("" for a character) and the character, or whether one
-// digit will do.
+// digit will do; for z the offset in minutes, "Z" or "" for any.
 using DateFormat = std::vector<std::pair<std::string, std::string>>;
 inline std::vector<algo::DatePart> date_parts(const DateFormat& format) {
   std::vector<algo::DatePart> parts;
   for (const auto& [field, other] : format) {
     if (field.size() > 1 || (field.empty() && other.size() != 1)) throw py::value_error("unknown part of a date format");
-    parts.push_back(field.empty() ? algo::DatePart{0, other[0], false} : algo::DatePart{field[0], 0, !other.empty()});
+    algo::DatePart part;
+    if (field.empty()) part.character = other[0];
+    else part.field = field[0], part.one_digit = !other.empty();
+    if (field == "z" && !other.empty()) part.offset = other == "Z" ? algo::DatePart::kZulu : std::stoi(other);
+    parts.push_back(part);
   }
   return parts;
 }

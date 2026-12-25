@@ -25,8 +25,8 @@ endif()
 find_package(Threads REQUIRED)
 add_library(turbopan STATIC
   src/core/buffer.cpp src/core/parallel.cpp
-  src/io/csv_scan.cpp
-  src/ops/aggregate.cpp src/ops/algo.cpp src/ops/factorize.cpp src/ops/join.cpp src/ops/labels.cpp src/ops/packed.cpp
+  src/io/csv_scan.cpp src/io/csv_write.cpp
+  src/ops/aggregate.cpp src/ops/algo.cpp src/ops/factorize.cpp src/ops/join.cpp src/ops/labels.cpp src/ops/numbers.cpp src/ops/packed.cpp
   src/ops/calendar.cpp src/ops/product.cpp src/ops/runs.cpp src/ops/windows.cpp
   src/ops/rank.cpp src/ops/rows.cpp src/ops/scan.cpp src/ops/sort.cpp src/ops/stats.cpp src/ops/strings.cpp src/ops/take.cpp src/ops/text.cpp
   src/simd/basic.cpp src/simd/pick.cpp)

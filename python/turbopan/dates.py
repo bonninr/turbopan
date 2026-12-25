@@ -7,6 +7,8 @@ NotImplemented to leave the call to pandas.
 from __future__ import annotations
 
 import functools
+import re
+import threading
 from _strptime import LocaleTime
 
 import numpy as np
@@ -149,7 +151,7 @@ def _parts(format):
     """The format for text_dates, or None if it has other fields than those."""
     fields = format.split("%")[1:]
     letters = [x[:1] for x in fields]
-    if "%%" in format or not format.isascii() or len(set(letters)) < len(letters) or not set(letters) <= set("YymdHIMSfbBp"):
+    if "%%" in format or not format.isascii() or len(set(letters)) < len(letters) or not set(letters) <= set("YymdHIMSfbBpz"):
         return None
     if ("Y" in letters) == ("y" in letters) or ("I" in letters) != ("p" in letters) or ("I" in letters and "H" in letters):
         return None
@@ -162,32 +164,160 @@ def _parts(format):
     for k, field in enumerate(fields):
         # One digit will do before a character or a name; the parser of ISO dates is stricter.
         alone = len(field) > 1 or k + 1 == len(fields) or letters[k + 1] in "bBp"
-        if len(field) > 1 and field[1].isdigit():
+        if len(field) > 1 and (field[1].isdigit() or (field[0] == "z" and field[1] in ":.")):
             return None
-        parts.append((field[0], "" if iso or not alone else "1"))
+        if field[0] == "z" and k + 1 < len(fields) and len(field) == 1:
+            return None
+        parts.append((field[0], "" if iso or not alone or field[0] == "z" else "1"))
         parts += [("", c) for c in field[1:]]
     return parts
 
 
-def _read(values, format):
-    """The microseconds of a column of texts, or None."""
+_NAT_TEXTS = ("", "NaT", "nat", "NAT", "nan", "NaN", "NAN")
+_OFFSET = re.compile(r"(?:Z|([+-])([0-9]{2}):?([0-9]{2}))(?=[^0-9:]*$)")
+
+
+def _first(values):
+    """The first text that is a date, or None."""
+    return next((x for x in values[:1000] if type(x) is str and x not in _NAT_TEXTS), None)
+
+
+_YEAR_FIRST = re.compile(r"[0-9]{4}[-/. ]?([0-9]{2})")
+_WHOLE_DATE = re.compile(r"[0-9]{4}[-/.](?:0[1-9]|1[0-2])[-/.][0-9]{2}(?![0-9])")
+_NUMBERS = re.compile(r"([0-9]{1,2})[-/. ]([0-9]{1,2})[-/. ][0-9]")
+_MONTH = re.compile(r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)", re.IGNORECASE)
+
+
+def _as_told(text, dayfirst) -> bool:
+    """Whether the day and the month surely stand in the order that `dayfirst`
+    says: pandas warns otherwise, and names the line of the program."""
+    if found := _YEAR_FIRST.match(text):
+        return not dayfirst and int(found[1]) <= 12
+    if _MONTH.search(text):
+        return True
+    found = _NUMBERS.match(text)
+    return found is not None and int(found[2 if dayfirst else 1]) <= 12
+
+
+def parts_of(format):
+    """The format for text_dates, or None where that takes no dates of it or a zone."""
+    parts = _parts(format)
+    return None if parts is None or ("z", "") in parts else parts
+
+
+@functools.lru_cache(maxsize=256)
+def _guess_shape(shape):
+    return guess_datetime_format(shape)
+
+
+def _guess(text, dayfirst):
+    """guess_datetime_format, once for all texts that begin with the year and
+    the month and look the same: which digits follow makes no difference."""
+    if not dayfirst and _WHOLE_DATE.match(text):
+        shape = re.sub("[0-9]", "1", text)
+        return _guess_shape(f"20{shape[2:]}")
+    return guess_datetime_format(text, dayfirst=dayfirst)
+
+
+def format_of(values, dayfirst=False):
+    """The format of a column of texts that pandas would guess without a
+    warning, or None."""
+    first = next((x for x in values[:1000] if type(x) is str), None)
+    # The format of the first text that is not missing is that of all.
+    if first is None or first in _NAT_TEXTS or not _as_told(first, dayfirst):
+        return None
+    return _guess(first, dayfirst)
+
+
+def _read(values, format, errors="raise", utc=False):
+    """The microseconds of a column of texts and their zone, or None. pandas
+    reads the rows of another form, and the whole column where that raises."""
     parts = _parts(format)
     if parts is None:
         return None
+    zone = None
+    if ("z", "") in parts:
+        first = _first(values)
+        shown = first and _OFFSET.search(first)
+        if not shown:
+            return None
+        if not utc:  # one offset for all
+            offset = "Z" if shown[0] == "Z" else str((-1 if shown[1] == "-" else 1) * (int(shown[2]) * 60 + int(shown[3])))
+            parts = [(field, offset if field == "z" else other) for field, other in parts]
+        one = np.empty(1, dtype=object)
+        one[0] = first
+        try:
+            zone = original["array_strptime"](one, format, exact=True, errors="raise", utc=utc)[1]
+        except (ValueError, TypeError):
+            return None
+        if zone is None:
+            return None
     found = kernels.text_dates(values, parts)
-    if found is None or (found == _LEFT).any() or (found == NAT).all():
+    if found is None or (found == NAT).all():
         return None
-    return found
+    left = np.flatnonzero(found == _LEFT)
+    if len(left):
+        if zone is not None or len(left) * 4 > len(values):
+            return None
+        try:
+            others, other_zone = original["array_strptime"](values[left], format, exact=True, errors=errors, utc=utc)
+        except (ValueError, TypeError):
+            return None  # the message names the row
+        if other_zone is not None or others.dtype.kind != "M":
+            return None
+        if not np.isnat(others).all():
+            if others.dtype != "M8[us]":
+                return None
+            found[left] = others.view(np.int64)
+        else:
+            found[left] = NAT
+    return found, zone
+
+
+#: The functions of pandas that `_read` calls.
+original: dict = {}
+# A column read by maybe_cache for the conversion that follows: (values, format, errors, utc, result).
+_ready = threading.local()
+
+
+def _read_once(values, format, errors, utc):
+    ready = getattr(_ready, "column", None)
+    _ready.column = None
+    if ready is not None and ready[0] is values and ready[1:4] == (format, errors, utc):
+        return ready[4]
+    return _read(values, format, errors, utc)
 
 
 def array_strptime(values, fmt, exact=True, errors="raise", utc=False, creso=None):
     """Texts of one format as datetime64[us]."""
     if exact not in (True, lib.no_default) or creso is not None or type(fmt) is not str or type(values) is not np.ndarray or values.ndim != 1:
         return NotImplemented
-    if values.dtype != object or not values.flags.c_contiguous:
+    if values.dtype != object or not values.flags.c_contiguous or len(values) < LEAST:
         return NotImplemented
-    found = _read(values, fmt)
-    return NotImplemented if found is None else (found.view("M8[us]"), None)
+    found = _read_once(values, fmt, errors, utc)
+    return NotImplemented if found is None else (found[0].view("M8[us]"), found[1])
+
+
+def convert_listlike(arg, format, name=None, utc=False, unit=None, errors="raise", dayfirst=None, yearfirst=None, exact=True):
+    """_convert_listlike_datetimes of a column of texts, without a copy of it."""
+    if unit is not None or exact not in (True, lib.no_default) or type(utc) is not bool:
+        return NotImplemented
+    values = objects(arg._values if isinstance(arg, pd.Index) else arg, LEAST)
+    if values is None:
+        return NotImplemented
+    if format is None:
+        format = format_of(values, dayfirst)
+    if type(format) is not str:
+        return NotImplemented
+    found = _read_once(values, format, errors, utc)
+    if found is None:
+        return NotImplemented
+    values, zone = found
+    dtype = values.view("M8[us]").dtype
+    if zone is not None or utc:
+        dtype = pd.DatetimeTZDtype("us", "UTC" if utc else zone)
+    made = pd.arrays.DatetimeArray._simple_new(values.view("M8[us]"), dtype=dtype)
+    return pd.DatetimeIndex._simple_new(made, name=name)
 
 
 def maybe_cache(arg, format, cache, convert_listlike, unit=None):
@@ -201,13 +331,15 @@ def maybe_cache(arg, format, cache, convert_listlike, unit=None):
     if values is None or options.get("exact") not in (True, lib.no_default):
         return NotImplemented
     if format is None:
-        first = next((x for x in values[:1000] if type(x) is str), None)
-        # The format of the first text that is not missing is that of all.
-        if first is None or first in ("", "NaT", "nat", "NAT", "nan", "NaN", "NAN"):
-            return NotImplemented
-        format = guess_datetime_format(first, dayfirst=options.get("dayfirst"))
-    if type(format) is not str or _read(values, format) is None:
+        format = format_of(values, options.get("dayfirst"))
+    if type(format) is not str:
         return NotImplemented
+    errors, utc = options.get("errors", "raise"), options.get("utc", False)
+    _ready.column = None
+    found = _read(values, format, errors, utc)
+    if found is None:
+        return NotImplemented
+    _ready.column = values, format, errors, utc, found
     return pd.Series(dtype=object)
 
 
@@ -324,3 +456,12 @@ def names_of_dates(dtindex, field, locale=None, reso=10):
     numbers[numbers < 0] = count
     status, found = kernels.take_objects(np.ascontiguousarray(names), numbers)
     return NotImplemented if status == 2 else found
+
+
+def patch(to):
+    from pandas.core.tools import datetimes
+
+    original["array_strptime"] = datetimes.array_strptime
+    to.function("text_dates", datetimes, "_maybe_cache", maybe_cache, (0,), LEAST)
+    to.function("text_dates", datetimes, "_convert_listlike_datetimes", convert_listlike, (0,), LEAST)
+    to.function("text_dates", datetimes, "array_strptime", array_strptime, (0,), LEAST)

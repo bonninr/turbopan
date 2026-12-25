@@ -94,20 +94,23 @@ def main(*inputs):
     for name, fn, native, exact in selected:
         tp.uninstall()
         expected, expected_error = run(fn)
-        assert tp.install(strict=True)
-        tp.reset_stats()
-        actual, actual_error = run(fn)
-        used = {k for k, v in tp.stats().items() if v["native"]}
-        try:
-            assert type(expected_error) is type(actual_error), (expected_error, actual_error)
-            if expected_error is None:
-                check(expected, actual, exact)
-            missing = set(native) - used
-            assert not missing, f"not accelerated: {sorted(missing)}, used {sorted(used)}"
-        except Exception:
-            failures += 1
-            lines = traceback.format_exc(limit=-1).splitlines()[-14:]
-            print("\n".join([f"FAIL {name}", *(line[:300] for line in lines), ""]))
+        for defer in (False, True):  # columns made at once, or when they are read
+            tp.uninstall()
+            assert tp.install(strict=True, defer=defer)
+            tp.reset_stats()
+            actual, actual_error = run(fn)
+            used = {k for k, v in tp.stats().items() if v["native"]}
+            try:
+                assert type(expected_error) is type(actual_error), (expected_error, actual_error)
+                if expected_error is None:
+                    check(expected, actual, exact)
+                missing = set() if defer else set(native) - used
+                assert not missing, f"not accelerated: {sorted(missing)}, used {sorted(used)}"
+            except Exception:
+                failures += 1
+                lines = traceback.format_exc(limit=-1).splitlines()[-14:]
+                print("\n".join([f"FAIL {name}{' (deferred)' if defer else ''}", *(line[:300] for line in lines), ""]))
+                break
     tp.uninstall()
     for x, snapshot in zip(inputs, snapshots):
         tm.assert_frame_equal(x, snapshot)

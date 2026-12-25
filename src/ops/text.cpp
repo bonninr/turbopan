@@ -489,7 +489,7 @@ bool begins(std::string_view s, size_t at, std::string_view name) {  // in any c
 
 i64 read_date_from(std::string_view s, const std::vector<DatePart>& format) {
   if (s.empty()) return kTextMissing;
-  i64 year = 1970, month = 1, day = 1, hour = 0, minute = 0, second = 0, micro = 0, half = -1;
+  i64 year = 1970, month = 1, day = 1, hour = 0, minute = 0, second = 0, micro = 0, half = -1, offset = 0;
   size_t p = 0;
   const auto digits = [&](size_t least, size_t most) -> i64 {
     i64 v = 0;
@@ -540,6 +540,24 @@ i64 read_date_from(std::string_view s, const std::vector<DatePart>& format) {
         v = half;
         p += 2;
         break;
+      case 'z': {
+        if (p >= s.size()) return kTextLeft;
+        const char sign = s[p++];
+        int is = DatePart::kZulu;
+        if (sign == '+' || sign == '-') {
+          const i64 hours = digits(2, 2);
+          if (p < s.size() && s[p] == ':') ++p;
+          const i64 minutes = digits(2, 2);
+          if (hours < 0 || hours > 23 || minutes < 0 || minutes > 59) return kTextLeft;
+          offset = hours * 60 + minutes;
+          if (sign == '-') offset = -offset;
+          is = static_cast<int>(offset);
+        } else if (sign != 'Z') {
+          return kTextLeft;
+        }
+        if (part.offset != DatePart::kAnyOffset && part.offset != is) return kTextLeft;
+        break;
+      }
       default: return kTextLeft;
     }
     if (v < 0) return kTextLeft;
@@ -547,7 +565,7 @@ i64 read_date_from(std::string_view s, const std::vector<DatePart>& format) {
   if (p != s.size() || year < 1 || month < 1 || month > 12 || day < 1 || day > days_in(year, month) || hour > 23 || minute > 59 || second > 59)
     return kTextLeft;
   if (half >= 0) hour = hour % 12 + 12 * half;
-  return (((days_since_1970(year, month, day) * 24 + hour) * 60 + minute) * 60 + second) * 1000000 + micro;
+  return (((days_since_1970(year, month, day) * 24 + hour) * 60 + minute - offset) * 60 + second) * 1000000 + micro;
 }
 
 }  // namespace

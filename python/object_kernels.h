@@ -11,7 +11,6 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
-#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -101,6 +100,25 @@ inline py::object argsort_objects(const py::array& values, bool ascending, bool 
   if (!algo::argsort_strings(data, n, resolve_object, ascending, na_last, static_cast<std::int64_t*>(out.data())))
     return py::none();
   return buffer_to_numpy(std::move(out), py::dtype::of<std::int64_t>(), {n});
+}
+
+// Whether two neighbours in a sorted order are the same text.
+inline bool has_ties(const py::array& values, const py::array_t<std::int64_t, py::array::c_style>& order) {
+  const void* const* data = object_data(values, "has_ties");
+  const std::int64_t n = values.size();
+  if (order.ndim() != 1 || order.size() != n) throw py::value_error("has_ties: bad order");
+  const std::int64_t* at = order.data();
+  StrRef before;
+  for (std::int64_t i = 0; i < n; ++i) {
+    StrRef s;
+    if (at[i] < 0 || at[i] >= n) throw py::value_error("has_ties: bad order");
+    if (!resolve_object(data[at[i]], &s)) return true;
+    if (i && !s.missing() && !before.missing() && s.length == before.length && s.width == before.width &&
+        std::memcmp(s.data, before.data, static_cast<std::size_t>(s.length) * static_cast<std::size_t>(s.width)) == 0)
+      return true;
+    before = s;
+  }
+  return false;
 }
 
 inline double repeated_share(const py::array& values) {
@@ -284,22 +302,6 @@ class NewObjects {
   std::unique_ptr<Held> held_;
 };
 
-inline py::array copy_objects(const py::array& src) {
-  require_contiguous(src, "copy_objects");
-  if (src.dtype().kind() != 'O') throw py::type_error("copy_objects: expected an object array");
-#ifdef Py_GIL_DISABLED
-  throw py::type_error("copy_objects: not available without the GIL");
-#endif
-  NewObjects result(std::vector<py::ssize_t>(src.shape(), src.shape() + src.ndim()));
-  auto* const* from = static_cast<PyObject* const*>(src.data());
-  PyObject** to = result.items();
-  turbopan::parallel_for(src.size(), 1 << 14, [&](std::int64_t lo, std::int64_t hi) {
-    RefAdder refs;
-    for (std::int64_t i = lo; i < hi; ++i) refs.add(to[i] = from[i]);
-  });
-  return result.finish();
-}
-
 // Takes along the last axis of a 1-D or 2-D object array; -1 gives `fill`
 // when allow_fill is set. Returns (status, result) like take().
 inline py::tuple take_objects(const py::array& src, const Int64Array& idx, const py::object& fill, bool allow_fill) {
@@ -400,12 +402,12 @@ inline py::list filter_arrays(const py::list& arrays, const py::array& mask) {
 }
 
 inline void bind_object_kernels(py::module_& m) {
-  m.def("copy_objects", &copy_objects, py::arg("values"));
   m.def("filter_arrays", &filter_arrays, py::arg("arrays"), py::arg("mask"));
   m.def("set_na", [](const py::object& na) { na_object() = py::object(na).release().ptr(); });
   m.def("factorize_objects", &factorize_objects, py::arg("values"), py::arg("sort") = false,
         py::arg("other") = py::none());
   m.def("match_string_keys", &match_string_keys, py::arg("build"), py::arg("probe"));
+  m.def("has_ties", &has_ties, py::arg("values"), py::arg("order"));
   m.def("argsort_objects", &argsort_objects, py::arg("values"), py::arg("ascending") = true, py::arg("na_last") = true);
   m.def("repeated_share", &repeated_share, py::arg("values"));
   m.def("str_len", &str_len, py::arg("values"));

@@ -186,8 +186,14 @@ enum Class : std::uint8_t { kNA = 1, kInt = 2, kFloat = 4, kBool = 8, kText = 16
 
 bool is_digit(char c) { return static_cast<unsigned char>(c - '0') < 10; }
 
-bool is_missing(const char* p, u32 n) {
+// More spellings of a missing value than the usual ones, or null.
+using Spellings = const std::vector<std::string>*;
+
+bool is_missing(const char* p, u32 n, Spellings more) {
   const auto is = [&](const char* s) { return std::strlen(s) == n && std::memcmp(p, s, n) == 0; };
+  if (more)
+    for (const std::string& s : *more)
+      if (s.size() == n && std::memcmp(p, s.data(), n) == 0) return true;
   if (n > 8) return false;
   switch (n) {
     case 0: return true;
@@ -201,8 +207,8 @@ bool is_missing(const char* p, u32 n) {
   }
 }
 
-Class classify_word(const char* p, u32 n, double* bool_out) {
-  if (is_missing(p, n)) return kNA;
+Class classify_word(const char* p, u32 n, double* bool_out, Spellings more) {
+  if (is_missing(p, n, more)) return kNA;
   // In upper or lower case, letter by letter.
   const auto is = [&](const char* s) { return std::equal(p, p + n, s, [](char a, char b) { return (a | 0x20) == b; }); };
   if ((n == 4 && is("true")) || (n == 5 && is("false"))) {
@@ -236,11 +242,11 @@ bool read_long(const char* p, const char* e, double* f) {
 }
 
 // Class of a field; kInt sets *i, kFloat sets *f, kBool sets *f to 0 or 1.
-Class classify(const char* p, u32 n, i64* i, double* f) {
+Class classify(const char* p, u32 n, i64* i, double* f, Spellings more) {
   const char* const e = p + n;
   if (n == 0) return kNA;
   const unsigned char c = static_cast<unsigned char>(*p);
-  if (!is_digit(*p) && c != '-' && c != '.' && c != '+' && c != ' ' && c != '\t') return classify_word(p, n, f);
+  if (!is_digit(*p) && c != '-' && c != '.' && c != '+' && c != ' ' && c != '\t') return classify_word(p, n, f, more);
 
   const bool negative = *p == '-';
   const char* const digits = p + (negative ? 1 : 0);
@@ -289,8 +295,8 @@ Class classify(const char* p, u32 n, i64* i, double* f) {
   // all that keeps it from being one.
   const char* a = p;
   while (a < e && (*a == ' ' || *a == '\t' || *a == '+' || *a == '-')) ++a;
-  if (a == e) return is_missing(p, n) ? kNA : kOdd;
-  if (!is_digit(*a) && *a != '.') return classify_word(p, n, f);
+  if (a == e) return is_missing(p, n, more) ? kNA : kOdd;
+  if (!is_digit(*a) && *a != '.') return classify_word(p, n, f, more);
   while (a < e && is_digit(*a)) ++a;
   if (a < e && *a == '.') ++a;
   while (a < e && is_digit(*a)) ++a;
@@ -301,7 +307,7 @@ Class classify(const char* p, u32 n, i64* i, double* f) {
   }
   while (a < e && (*a == ' ' || *a == '\t')) ++a;
   if (a == e) return kOdd;
-  return classify_word(p, n, f);
+  return classify_word(p, n, f, more);
 }
 
 // ---------------------------------------------------------------------------
@@ -397,7 +403,7 @@ void merge_text(ScannedColumn& column, std::vector<Buffer>& arena) {
 
   // How many of the sampled strings repeat? A merged string saves a Python
   // object, which costs several lookups.
-  bool merge = true;
+  bool merge = parts.size() > 1;  // a part by itself holds each string once, or hardly any twice
   std::size_t expected = total;
   if (parts.size() > 1) {
     std::vector<std::vector<u64>> found(parts.size());
@@ -766,7 +772,7 @@ void to_double(char* values, i64 n) {
 // With flat (codes and entries of the column, at this chunk's first row), a
 // text column also gets codes counted from that row: see ScannedColumn.
 const char* convert(const std::vector<Token>& tokens, std::size_t /*width*/, std::size_t column, char* values,
-                    Chunk& chunk, std::int32_t* flat_codes = nullptr, i64* flat_entries = nullptr,
+                    Chunk& chunk, Spellings more, bool as_text, std::int32_t* flat_codes = nullptr, i64* flat_entries = nullptr,
                     std::atomic<bool>* unique = nullptr) {
   Part& part = chunk.parts[column];
   const i64 rows = chunk.rows;
@@ -775,17 +781,17 @@ const char* convert(const std::vector<Token>& tokens, std::size_t /*width*/, std
   i64 iv = 0;
   double fv = 0;
   const auto token = [&](i64 row) -> const Token& { return t[static_cast<std::size_t>(row)]; };
-  for (; r < rows; ++r) {
+  for (; r < rows && !as_text; ++r) {
     const Token& k = token(r);
-    if (k.escaped || classify(k.data, k.length, &iv, &fv) != kInt) break;
+    if (k.escaped || classify(k.data, k.length, &iv, &fv, more) != kInt) break;
     std::memcpy(values + r * 8, &iv, 8);
   }
   if (r > 0) part.seen |= kInt;
   if (r == rows) return nullptr;
   to_double(values, r);
-  for (; r < rows; ++r) {
+  for (; r < rows && !as_text; ++r) {
     const Token& k = token(r);
-    const Class c = k.escaped ? kText : classify(k.data, k.length, &iv, &fv);
+    const Class c = k.escaped ? kText : classify(k.data, k.length, &iv, &fv, more);
     if (c > kFloat) break;
     part.seen |= c;
     if (c == kNA) fv = std::numeric_limits<double>::quiet_NaN();
@@ -816,8 +822,10 @@ const char* convert(const std::vector<Token>& tokens, std::size_t /*width*/, std
       Class c = kText;
       if (k.escaped) {
         s = chunk.unescaped.emplace_back(unescape(k));
+      } else if (as_text) {
+        c = is_missing(k.data, k.length, more) ? kNA : kText;
       } else {
-        c = classify(k.data, k.length, &iv, &fv);
+        c = classify(k.data, k.length, &iv, &fv, more);
       }
       seen |= c;
       codes[r] = c == kNA ? -1 : text.add(s, r) + first;
@@ -827,9 +835,24 @@ const char* convert(const std::vector<Token>& tokens, std::size_t /*width*/, std
     if (text.too_long()) return "text above 16 MiB";
     part.seen |= seen;
   }
+  if (as_text) part.seen |= kText;  // also where all are missing
   if (part.seen == kBool) {
     for (r = 0; r < rows; ++r) values[r] = static_cast<char>(is_true[static_cast<std::size_t>(codes[r] - first)]);
     part.text = {};
+  }
+  return nullptr;
+}
+
+// A column of dates, or the reason why it is not one.
+const char* convert_dates(const std::vector<Token>& tokens, std::size_t column, i64* out, const Chunk& chunk, Spellings more,
+                          const std::vector<algo::DatePart>& format) {
+  const algo::TextNumber read = algo::read_date(format);
+  const Token* t = tokens.data() + column * static_cast<std::size_t>(chunk.rows);
+  for (i64 r = 0; r < chunk.rows; ++r) {
+    const Token& k = t[r];
+    if (k.escaped) return "date";
+    out[r] = is_missing(k.data, k.length, more) ? algo::kTextMissing : read(std::string_view(k.data, k.length));
+    if (out[r] == algo::kTextLeft) return "date";
   }
   return nullptr;
 }
@@ -882,6 +905,17 @@ struct Storage {
   std::vector<Chunk> chunks;
 };
 
+// The bytes of a small file, padded; an empty buffer when it cannot be read.
+Buffer padded_file(const std::filesystem::path& path, i64 size) {
+  std::ifstream file;
+  file.rdbuf()->pubsetbuf(nullptr, 0);
+  file.open(path, std::ios::binary);
+  Buffer copy(static_cast<std::size_t>(size + kPad));
+  if (!file.read(static_cast<char*>(copy.data()), size)) return Buffer();
+  std::memset(static_cast<char*>(copy.data()) + size, '\n', static_cast<std::size_t>(kPad));
+  return copy;
+}
+
 Buffer padded_copy(const char* data, i64 n) {
   Buffer copy(static_cast<std::size_t>(n + kPad));
   std::memcpy(copy.data(), data, static_cast<std::size_t>(n));
@@ -891,7 +925,65 @@ Buffer padded_copy(const char* data, i64 n) {
 
 }  // namespace
 
-bool scan_file(const std::string& path, char delimiter, Scanned& out, std::string& why, bool flat) {
+namespace {
+
+// Past `lines` line ends from p on, or null: no quotes may lie there.
+const char* skip_lines(const char* p, const char* end, i64 lines) {
+  for (; lines > 0; --lines) {
+    const void* found = p < end ? std::memchr(p, '\n', static_cast<std::size_t>(end - p)) : nullptr;
+    if (!found) return nullptr;
+    const char* const next = static_cast<const char*>(found) + 1;
+    for (const char* q = p; q < next; ++q)
+      if (*q == '"' || (*q == '\r' && q[1] != '\n')) return nullptr;
+    p = next;
+  }
+  return p;
+}
+
+// The fields of the first record at head.p.
+const char* read_head(Scan& head, bool small, std::vector<std::string>& names) {
+  const char* const text = head.p;
+  if (text >= head.end || *text == '\n' || *text == '\r' || *text == ' ' || *text == '\t') return "header";
+  for (;;) {
+    Token t;
+    const Stop stop = next_field(head, t);
+    if (stop == Stop::Bad || (!small && head.p >= head.end)) return "header";
+    names.push_back(t.escaped ? unescape(t) : std::string(t.data, t.length));
+    if (names.back().find_first_of("\r\n") != std::string::npos) return "header";
+    if (stop == Stop::Row) return nullptr;
+  }
+}
+
+}  // namespace
+
+bool scan_head(const std::string& path, char delimiter, i64 skip, std::vector<std::string>& fields,
+               std::vector<std::string>* second, std::string& why) {
+  std::ifstream file(std::filesystem::path(std::u8string(path.begin(), path.end())), std::ios::binary);
+  const char* reason = "header";
+  for (const i64 most : {i64{1} << 12, i64{1} << 16}) {  // both lines mostly stand in the first page
+    std::string text(static_cast<std::size_t>(most + kPad), '\n');
+    file.clear();
+    file.seekg(0);
+    file.read(text.data(), most);
+    const i64 size = file.gcount();
+    std::fill(text.begin() + size, text.end(), '\n');
+    const char* const end = text.data() + size;
+    const char* const start = skip_lines(text.data(), end, skip);
+    Scan head{start, end, delimiter};
+    fields.clear();
+    if (second) second->clear();
+    reason = start ? read_head(head, size < most, fields) : "header";
+    const bool whole = !reason && (!second || !read_head(head, size < most, *second));
+    if (whole || size < most) break;
+    if (second) second->clear();
+  }
+  if (reason) why = reason;
+  return !reason;
+}
+
+bool scan_file(const std::string& path, char delimiter, Scanned& out, std::string& why, const ScanOptions& options) {
+  const bool flat = options.flat;
+  const Spellings more = options.missing.empty() ? nullptr : &options.missing;
   const auto fail = [&](const char* reason) {
     why = reason;
     return false;
@@ -908,13 +1000,10 @@ bool scan_file(const std::string& path, char delimiter, Scanned& out, std::strin
   auto storage = std::make_shared<Storage>();
   const int blocks = static_cast<int>((size + kChunkBytes - 1) / kChunkBytes);
   std::vector<Counts> counts(static_cast<std::size_t>(blocks));
-  const char* text = storage->mapping.open(file, size);
-  if (!text) return fail("cannot read the file");
   const bool padded = size < 4 * kChunkBytes;  // the last chunk is followed by kPad readable bytes
-  if (padded) {
-    storage->tail = padded_copy(text, size);
-    text = static_cast<const char*>(storage->tail.data());
-  }
+  if (padded) storage->tail = padded_file(file, size);
+  const char* text = padded ? static_cast<const char*>(storage->tail.data()) : storage->mapping.open(file, size);
+  if (!text) return fail("cannot read the file");
   parallel_run(blocks, [&](int b) {
     const i64 lo = b * kChunkBytes;
     counts[static_cast<std::size_t>(b)] = count_bytes(text + lo, std::min(kChunkBytes, size - lo));
@@ -930,19 +1019,20 @@ bool scan_file(const std::string& path, char delimiter, Scanned& out, std::strin
   // Header.
   // Scanning a field reads a little past it; a header this long is not one.
   const char* const head_end = small ? text + size : text + kChunkBytes;
-  Scan head{text, head_end, delimiter};
-  if (*text == '\n' || *text == '\r' || *text == ' ' || *text == '\t') return fail("header");
-  for (;;) {
-    Token t;
-    const Stop stop = next_field(head, t);
-    if (stop == Stop::Bad || (!small && head.p >= head_end)) return fail("header");
-    out.names.push_back(t.escaped ? unescape(t) : std::string(t.data, t.length));
-    if (out.names.back().find_first_of("\r\n") != std::string::npos) return fail("header");
-    if (stop == Stop::Row) break;
+  const char* const start = skip_lines(text, head_end, options.skip);
+  if (!start) return fail("header");
+  Scan head{start, head_end, delimiter};
+  if (const char* reason = read_head(head, small, out.names)) return fail(reason);
+  if (!options.header) {  // the first row, which gives the width
+    head.p = start;
+    for (std::string& name : out.names) name.clear();
   }
   const std::size_t width = out.names.size();
   const char* const end = text + size;
   if (head.p >= end) return fail("no rows");
+  if (!options.columns.empty() && options.columns.size() != width) return fail("columns");
+  if (!options.dates.empty() && options.dates.size() != width) return fail("columns");
+  const auto way = [&](std::size_t k) { return options.columns.empty() ? ScanOptions::Usual : options.columns[k]; };
 
   // Cut at the first line end outside quotes in each block: an even number of
   // quotes precedes it.
@@ -1006,7 +1096,8 @@ bool scan_file(const std::string& path, char delimiter, Scanned& out, std::strin
     out.rows += c.rows;
   }
   out.columns.resize(width);
-  for (ScannedColumn& column : out.columns) column.values = Buffer(static_cast<std::size_t>(out.rows) * 8);
+  for (std::size_t k = 0; k < width; ++k)
+    if (way(k) != ScanOptions::Leave) out.columns[k].values = Buffer(static_cast<std::size_t>(out.rows) * 8);
   if (flat) {
     if (out.rows >= std::numeric_limits<std::int32_t>::max()) return fail("too many rows");
     out.flat_text = Buffer(static_cast<std::size_t>(size));
@@ -1030,14 +1121,20 @@ bool scan_file(const std::string& path, char delimiter, Scanned& out, std::strin
     }
     const char* reason = tokenize(lo, hi, delimiter, width, chunk.rows, tokens);
     for (std::size_t k = 0; k < width && !reason; ++k) {
+      if (way(k) == ScanOptions::Leave) continue;
+      const bool as_text = way(k) == ScanOptions::AsText;
       ScannedColumn& column = out.columns[k];
       char* values = static_cast<char*>(column.values.data()) + chunk.first_row * 8;
+      if (way(k) == ScanOptions::AsDate) {
+        if ((reason = convert_dates(tokens, k, reinterpret_cast<i64*>(values), chunk, more, options.dates[k]))) break;
+        continue;
+      }
       if (flat) {
-        reason = convert(tokens, width, k, values, chunk,
+        reason = convert(tokens, width, k, values, chunk, more, as_text,
                          static_cast<std::int32_t*>(column.flat_codes.data()) + chunk.first_row,
                          static_cast<i64*>(column.flat_entries.data()) + chunk.first_row, &unique[k]);
       } else {
-        reason = convert(tokens, width, k, values, chunk);
+        reason = convert(tokens, width, k, values, chunk, more, as_text);
       }
     }
     if (flat && !reason) {
@@ -1053,6 +1150,15 @@ bool scan_file(const std::string& path, char delimiter, Scanned& out, std::strin
   // One type per column.
   for (std::size_t k = 0; k < width; ++k) {
     ScannedColumn& column = out.columns[k];
+    if (way(k) == ScanOptions::Leave) {
+      column = ScannedColumn();
+      column.type = Type::None;
+      continue;
+    }
+    if (way(k) == ScanOptions::AsDate) {
+      column.type = Type::Date;
+      continue;
+    }
     std::uint8_t seen = 0;
     bool every_text = true;  // every chunk shows text, or nothing at all
     for (const Chunk& c : chunks) {
@@ -1097,6 +1203,7 @@ bool scan_file(const std::string& path, char delimiter, Scanned& out, std::strin
       if (column.type == Type::Bool) std::memmove(values + c.first_row, values + c.first_row * 8, static_cast<std::size_t>(c.rows));
   }
   for (ScannedColumn& column : out.columns) {
+    if (column.type == Type::None) continue;
     if (column.type != Type::Text) {
       column.flat_codes = Buffer();
       column.flat_entries = Buffer();

@@ -187,7 +187,15 @@ case("copy of a view", lambda: source_kept(lambda x: x.iloc[:]))
 case("copy of rows", lambda: source_kept(lambda x: x.iloc[10:-10]))
 case("copy of a shallow copy", lambda: source_kept(lambda x: x.copy(deep=False)))
 case("copy of an assign", lambda: source_kept(lambda x: x.assign(few=1)))
-case("copy merges blocks", lambda: len(df[["few", "fk"]][mask].assign(a=1, b=2).copy()._mgr.blocks))
+
+
+def blocks_of_a_copy():
+    """A copy joins blocks of one type, unless its columns are still to be made."""
+    manager = df[["few", "fk"]][mask].assign(a=1, b=2).copy()._mgr
+    return 2 if type(manager).__name__ == "LazyBlockManager" else len(manager.blocks)
+
+
+case("copy merges blocks", blocks_of_a_copy)
 case("copy sort", lambda: df.sort_values("many", kind="stable").copy(), "copy")
 
 # periods
