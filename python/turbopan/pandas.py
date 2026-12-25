@@ -2046,7 +2046,8 @@ def _nancorr(mat, cov=False, minp=None):
     moments = kernels.comoments(np.ascontiguousarray(mat.T)) if mat.size >= MIN_ELEMENTS and rows >= max(2, least) else None
     if moments is None:  # few values, or missing or infinite ones
         columns = mat.shape[1]
-        if columns * (columns + 1) // 2 < 2 * max(8, 65536 // rows):  # one thread: no gain where a row has only some values
+        # On one thread there is no gain where many rows have only some of the values.
+        if rows >= 1000 and columns * (columns + 1) // 2 < 2 * max(8, 65536 // rows):
             there = np.isfinite(mat)
             count = np.count_nonzero(there)
             if count < mat.size and count != columns * np.count_nonzero(there.all(axis=1)):
