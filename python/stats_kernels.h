@@ -201,6 +201,47 @@ inline py::object period_number(const Int64Array& values, int unit, std::int64_t
   return buffer_to_numpy(std::move(out), py::dtype::of<std::int64_t>(), {n});
 }
 
+namespace detail_stats {
+
+// f(typed pointer) for float64 or int64 values.
+template <class F>
+void with_numbers(const py::array& a, const char* what, F&& f) {
+  require_contiguous(a, what);
+  if (py::isinstance<py::array_t<double>>(a)) return f(static_cast<const double*>(a.data()));
+  if (py::isinstance<py::array_t<std::int64_t>>(a)) return f(static_cast<const std::int64_t*>(a.data()));
+  throw py::type_error(std::string(what) + ": expected float64 or int64 values");
+}
+
+}  // namespace detail_stats
+
+// The values at ascending places of the sorted column, which holds no NaN.
+inline py::array order_statistics(const py::array& values, const std::vector<std::int64_t>& at) {
+  const std::int64_t n = values.size();
+  if (!std::is_sorted(at.begin(), at.end()) || (!at.empty() && (at.front() < 0 || at.back() >= n)))
+    throw py::value_error("order_statistics: places out of order or range");
+  Buffer out = output_buffer(static_cast<std::int64_t>(at.size()), 8);
+  detail_stats::with_numbers(values, "order_statistics", [&](const auto* v) {
+    using T = std::remove_const_t<std::remove_pointer_t<decltype(v)>>;
+    py::gil_scoped_release nogil;
+    algo::order_statistics(v, n, at, static_cast<T*>(out.data()));
+  });
+  return buffer_to_numpy(std::move(out), values.dtype(), {static_cast<py::ssize_t>(at.size())});
+}
+
+// numpy's searchsorted of values in ascending bounds of the same dtype.
+inline py::array place_among(const py::array& values, const py::array& bounds, bool right) {
+  if (!values.dtype().equal(bounds.dtype())) throw py::type_error("place_among: dtypes differ");
+  require_contiguous(bounds, "place_among");
+  const std::int64_t n = values.size(), count = bounds.size();
+  Buffer out = output_buffer(n, 8);
+  detail_stats::with_numbers(values, "place_among", [&](const auto* v) {
+    const auto* b = static_cast<decltype(v)>(bounds.data());
+    py::gil_scoped_release nogil;
+    algo::place_among(v, n, b, count, right, static_cast<std::int64_t*>(out.data()));
+  });
+  return buffer_to_numpy(std::move(out), py::dtype::of<std::int64_t>(), {n});
+}
+
 inline void bind_stats_kernels(py::module_& m) {
   m.def("nanmedian", &reduce<algo::nanmedian>, py::arg("values"));
   m.def("nansumsq", &reduce<algo::nansumsq>, py::arg("values"));
@@ -219,6 +260,8 @@ inline void bind_stats_kernels(py::module_& m) {
   m.def("isin", &isin, py::arg("values"), py::arg("set"));
   m.def("comoments", &comoments, py::arg("columns"));
   m.def("date_field", &date_field, py::arg("values"), py::arg("field"), py::arg("ticks_per_second"));
+  m.def("order_statistics", &order_statistics, py::arg("values"), py::arg("at"));
+  m.def("place_among", &place_among, py::arg("values"), py::arg("bounds"), py::arg("right"));
   m.def("period_number", &period_number, py::arg("values"), py::arg("unit"), py::arg("ticks_per_second"));
 }
 

@@ -12,8 +12,10 @@
 #include "numpy_kernels.h"
 #include "object_kernels.h"
 #include "scan_kernels.h"
+#include "small_steps.h"
 #include "stats_kernels.h"
 #include "string_column_kernels.h"
+#include "text_kernels.h"
 #include "turbopan/parallel.h"
 #include "turbopan/simd.h"
 
@@ -25,7 +27,9 @@ PYBIND11_MODULE(_core, m) {
   turbopan_py::bind_scan_kernels(kernels);
   turbopan_py::bind_block_memory(kernels);
   turbopan_py::bind_gate(kernels);
+  turbopan_py::bind_small_steps(kernels);
   turbopan_py::bind_label_kernels(kernels);
+  turbopan_py::bind_text_kernels(kernels);
   turbopan_py::bind_array_kernels(kernels);
   turbopan_py::bind_object_kernels(kernels);
   turbopan_py::bind_stats_kernels(kernels);

@@ -10,6 +10,7 @@
 #include <span>
 #include <vector>
 
+#include "calendar.h"
 #include "grouping.h"
 #include "turbopan/simd.h"
 
@@ -1020,32 +1021,141 @@ void roll_fixed(Roll op, const double* values, i64 n, i64 window, i64 start_shif
 }
 
 // ---------------------------------------------------------------------------
-// Calendar fields
+// Values by their place in the order
 // ---------------------------------------------------------------------------
 namespace {
 
-struct Civil {
-  i64 year;
-  int month, day;
-};
-
-// Proleptic Gregorian date of a day count since 0000-03-01. Years are counted
-// from March, which puts the leap day last.
-constexpr i64 kEpoch = 719468;  // 1970-01-01
-Civil civil(unsigned doe, i64 era) {
-  const unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-  const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-  const unsigned mp = (5 * doy + 2) / 153;
-  const int month = static_cast<int>(mp < 10 ? mp + 3 : mp - 9);
-  return {static_cast<i64>(yoe) + era * 400 + (month <= 2 ? 1 : 0), month, static_cast<int>(doy - (153 * mp + 2) / 5 + 1)};
+// Bounds that almost surely enclose each place come from a sample; one pass
+// then counts the values below them and keeps those inside.
+template <class T>
+void order_statistics_impl(const T* v, i64 n, const std::vector<i64>& at, T* out) {
+  if (at.empty()) return;
+  struct Band {
+    T lo, hi;
+    size_t first, last;  // of the places in it
+  };
+  std::vector<Band> bands;
+  constexpr i64 kSample = 8192;
+  if (n >= 8 * kSample) {
+    std::vector<T> sample(static_cast<size_t>(kSample));
+    for (i64 i = 0; i < kSample; ++i) sample[static_cast<size_t>(i)] = v[n / kSample * i + n / kSample / 2];
+    std::sort(sample.begin(), sample.end());
+    const double share = static_cast<double>(kSample) / static_cast<double>(n);
+    for (size_t k = 0; k < at.size(); ++k) {
+      const double place = static_cast<double>(at[k]) * share;
+      const double spread = 6 * std::sqrt(std::max(place * (1 - place / static_cast<double>(kSample)), 1.0)) + 4;
+      const i64 a = static_cast<i64>(place - spread), b = static_cast<i64>(place + spread);
+      constexpr T kLow = std::numeric_limits<T>::has_infinity ? -std::numeric_limits<T>::infinity() : std::numeric_limits<T>::lowest();
+      constexpr T kHigh = std::numeric_limits<T>::has_infinity ? std::numeric_limits<T>::infinity() : std::numeric_limits<T>::max();
+      const Band band{a < 0 ? kLow : sample[static_cast<size_t>(a)], b >= kSample ? kHigh : sample[static_cast<size_t>(b)], k, k + 1};
+      if (!bands.empty() && band.lo <= bands.back().hi) bands.back().hi = band.hi, bands.back().last = k + 1;
+      else bands.push_back(band);
+    }
+  }
+  const auto whole = [&](size_t first, size_t last) {  // no use of bounds
+    std::vector<T> all(v, v + n);
+    i64 from = 0;
+    for (size_t k = first; k < last; ++k) {
+      std::nth_element(all.begin() + from, all.begin() + at[k], all.end());
+      out[k] = all[static_cast<size_t>(at[k])];
+      from = at[k];
+    }
+  };
+  if (bands.empty()) return whole(0, at.size());
+  const int chunks = chunk_count(n);
+  const size_t count = bands.size();
+  std::vector<std::vector<T>> inside(static_cast<size_t>(chunks) * count);
+  std::vector<i64> below(static_cast<size_t>(chunks) * count, 0);
+  run_chunks(chunks, n, [&](int t, i64 lo, i64 hi) {
+    constexpr i64 kStep = 1024;
+    T kept[kStep + 1];
+    for (i64 i = lo; i < hi; i += kStep) {
+      const i64 m = std::min(kStep, hi - i);
+      for (size_t b = 0; b < count; ++b) {
+        const T low = bands[b].lo, high = bands[b].hi;
+        i64 under = 0, w = 0;
+        for (i64 j = 0; j < m; ++j) under += v[i + j] < low ? 1 : 0;
+        for (i64 j = 0; j < m; ++j) {
+          kept[w] = v[i + j];
+          w += (v[i + j] >= low) & (v[i + j] <= high) ? 1 : 0;
+        }
+        const size_t slot = static_cast<size_t>(t) * count + b;
+        below[slot] += under;
+        inside[slot].insert(inside[slot].end(), kept, kept + w);
+      }
+    }
+  });
+  parallel_run(static_cast<int>(count), [&](int b) {
+    const Band& band = bands[static_cast<size_t>(b)];
+    std::vector<T> all;
+    i64 under = 0;
+    for (size_t t = 0; t < static_cast<size_t>(chunks); ++t) {
+      const auto& part = inside[t * count + static_cast<size_t>(b)];
+      under += below[t * count + static_cast<size_t>(b)];
+      all.insert(all.end(), part.begin(), part.end());
+    }
+    if (at[band.first] < under || at[band.last - 1] >= under + static_cast<i64>(all.size())) return whole(band.first, band.last);
+    i64 from = 0;
+    for (size_t k = band.first; k < band.last; ++k) {
+      const i64 place = at[k] - under;
+      std::nth_element(all.begin() + from, all.begin() + place, all.end());
+      out[k] = all[static_cast<size_t>(place)];
+      from = place;
+    }
+  });
 }
-Civil civil(i64 days) {
-  const i64 era = (days >= 0 ? days : days - 146096) / 146097;
-  return civil(static_cast<unsigned>(days - era * 146097), era);
-}
-Civil civil(std::uint32_t days) { return civil(days % 146097, days / 146097); }  // most dates: 32 bits are quicker
 
-bool leap(i64 y) { return y % 4 == 0 && (y % 100 != 0 || y % 400 == 0); }
+template <class T>
+void place_among_impl(const T* v, i64 n, const T* bounds, i64 count, bool right, i64* out) {
+  const auto fill = [&](auto&& place) {
+    const int chunks = chunk_count(n);
+    const bool past = n * 8 >= kStreamBytes && line_aligned(out);
+    parallel_run(chunks, [&](int t) {
+      const auto edge = [&](int k) { return k >= chunks ? n : (n * k / chunks) & ~i64{63}; };
+      write_lines(out, edge(t), edge(t + 1), past, [&](i64 i) { return place(v[i]); });
+      if (past) stream_fence();
+    });
+  };
+  if (count <= 24) {
+    const auto among = [&](auto&& before) {
+      constexpr i64 kStep = 256;
+      run_chunks(chunk_count(n), n, [&](int, i64 lo, i64 hi) {
+        for (i64 at = lo; at < hi; at += kStep) {
+          const i64 m = std::min(kStep, hi - at);
+          i64 found[kStep] = {};
+          for (i64 k = 0; k < count; ++k) {
+            const T bound = bounds[k];
+            for (i64 j = 0; j < m; ++j) found[j] += before(bound, v[at + j]) ? 1 : 0;
+          }
+          std::copy(found, found + m, out + at);
+        }
+      });
+    };
+    // Not "bound < value": a NaN is after every bound.
+    if (right) among([](T bound, T x) { return !(bound > x); });
+    else among([](T bound, T x) { return !(bound >= x); });
+    return;
+  }
+  const auto after = [](T a, T b) { return a < b || (b != b && a == a); };
+  if (right) fill([&](T x) { return static_cast<i64>(std::upper_bound(bounds, bounds + count, x, after) - bounds); });
+  else fill([&](T x) { return static_cast<i64>(std::lower_bound(bounds, bounds + count, x, after) - bounds); });
+}
+
+}  // namespace
+
+void order_statistics(const double* v, i64 n, const std::vector<i64>& at, double* out) { order_statistics_impl(v, n, at, out); }
+void order_statistics(const i64* v, i64 n, const std::vector<i64>& at, i64* out) { order_statistics_impl(v, n, at, out); }
+void place_among(const double* v, i64 n, const double* bounds, i64 count, bool right, i64* out) {
+  place_among_impl(v, n, bounds, count, right, out);
+}
+void place_among(const i64* v, i64 n, const i64* bounds, i64 count, bool right, i64* out) {
+  place_among_impl(v, n, bounds, count, right, out);
+}
+
+// ---------------------------------------------------------------------------
+// Calendar fields
+// ---------------------------------------------------------------------------
+namespace {
 
 constexpr int kDaysBefore[] = {0, 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
 constexpr int kMonthDays[] = {0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};

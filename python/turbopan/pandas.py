@@ -35,7 +35,7 @@ import pandas as pd
 from pandas._libs.lib import no_default
 
 from ._core import kernels
-from . import fast_frames, fast_numbers, labels, memory, packs
+from . import dates, fast_frames, fast_numbers, labels, memory, packs, steps, text
 from .arrays import MIN_ELEMENTS, NAT
 from .arrays import box_like as _box_like
 from .arrays import factorize_objects as _factorize_objects
@@ -98,14 +98,16 @@ def _accelerate(name, native, original, sized=(), least=None):
     return gate
 
 
-def _rebind(old, new) -> None:
-    """Replaces a function in every pandas module that imported it by name."""
+def _rebind(changes) -> None:
+    """Replaces functions in every pandas module that imported them by name.
+    `changes`: pairs of the old one and the new one."""
+    found = {id(old): new for old, new in changes}
     for modname, module in list(sys.modules.items()):
         if module is None or not (modname == "pandas" or modname.startswith("pandas.")):
             continue
         for attr, value in list(vars(module).items()):
-            if value is old:
-                setattr(module, attr, new)
+            if id(value) in found:
+                setattr(module, attr, found[id(value)])
 
 
 class _Patches:
@@ -113,12 +115,12 @@ class _Patches:
 
     def __init__(self, undo):
         self.undo = undo
+        self.functions = {}  # function -> its gate, not yet in place
 
     def function(self, name, module, attr, native, sized=(), least=None):
         original = getattr(module, attr)
-        gate = _accelerate(name, native, original, sized, least)
-        _rebind(original, gate)
-        self.undo.append(lambda: _rebind(gate, original))
+        # a second native for a function stands before the first one
+        self.functions[original] = _accelerate(name, native, self.functions.get(original, original), sized, least)
 
     def set(self, cls, attr, value):
         original = cls.__dict__[attr]
@@ -128,6 +130,9 @@ class _Patches:
     def method(self, name, cls, attr, native, sized=(), least=None):
         self.set(cls, attr, _accelerate(name, native, cls.__dict__[attr], sized, least))
 
+    def classmethod(self, name, cls, attr, native, sized=(), least=None):
+        self.set(cls, attr, classmethod(_accelerate(name, native, cls.__dict__[attr].__func__, sized, least)))
+
     def property(self, name, cls, attr, native, sized=(), least=None):
         self.set(cls, attr, property(_accelerate(name, native, cls.__dict__[attr].fget, sized, least)))
 
@@ -136,6 +141,12 @@ class _Patches:
         from pandas.util._decorators import cache_readonly
 
         self.set(cls, attr, cache_readonly(_accelerate(name, native, cls.__dict__[attr].fget, sized, least)))
+
+    def finish(self):
+        """Puts the gates of all functions in place, in one pass over the modules of pandas."""
+        changes, self.functions = list(self.functions.items()), {}
+        self.undo.append(lambda: _rebind([(gate, original) for original, gate in changes]))
+        _rebind(changes)
 
 
 def install(strict: bool = False, fast: bool = False) -> bool:
@@ -155,7 +166,9 @@ def install(strict: bool = False, fast: bool = False) -> bool:
             return False
         _gates.clear()
         try:
-            _patch(_Patches(_undo))
+            patches = _Patches(_undo)
+            _patch(patches)
+            patches.finish()
             _install_allocator()
         except BaseException:
             uninstall()
@@ -172,7 +185,9 @@ def _set_fast(fast) -> None:
     global _FAST, _plain_gates
     if fast and not _undo_fast:
         _plain_gates = len(_gates)
-        _patch_fast(_Patches(_undo_fast))
+        patches = _Patches(_undo_fast)
+        _patch_fast(patches)
+        patches.finish()
     elif not fast and _undo_fast:
         memory.finish_all()
         while _undo_fast:
@@ -189,7 +204,7 @@ def _patch(to) -> None:
     from pandas._libs.tslibs import fields, vectorized
     from pandas._libs.window import aggregations
     from pandas.core import algorithms, indexing, nanops, sorting
-    from pandas.core.array_algos import take, transforms
+    from pandas.core.array_algos import quantile, take, transforms
     from pandas.core.arrays.datetimelike import DatetimeLikeArrayMixin, TimelikeOps
     from pandas.core.arrays.string_ import BaseStringArray
     from pandas.core.computation import expressions
@@ -204,6 +219,7 @@ def _patch(to) -> None:
     from pandas.core.reshape import merge
     from pandas.core.strings.accessor import StringMethods
     from pandas.core.strings.object_array import ObjectStringArrayMixin
+    from pandas.core.tools import datetimes
     from pandas.core.window import rolling
     from pandas.io.parsers import readers
 
@@ -216,6 +232,7 @@ def _patch(to) -> None:
         + [(StringMethods, "_orig"), (rolling.Rolling, "obj"), (ops.BaseGrouper, "ids"), (ops.BinGrouper, "ids")]
         + [(generic.SeriesGroupBy, "obj"), (generic.DataFrameGroupBy, "obj")]
     )
+    steps.patch(to)
     first = (0,)
     to.function("sort", sorting, "nargsort", _nargsort, first)
     to.function("sort_multi", sorting, "lexsort_indexer", _lexsort_indexer, first)
@@ -254,6 +271,11 @@ def _patch(to) -> None:
     to.function("rank", algorithms, "rank", _rank, first)
     to.method("rank", NDFrame, "rank", _series_rank, first)
     to.function("median", nanops, "nanmedian", _nanmedian, first)
+    to.function("quantile", quantile, "_nanquantile", _nanquantile, first)
+    to.function("text_dates", datetimes, "_maybe_cache", dates.maybe_cache, first, dates.LEAST)
+    to.function("text_dates", datetimes, "array_strptime", dates.array_strptime, first, dates.LEAST)
+    to.method("date_texts", pd.arrays.DatetimeArray, "_format_native_types", dates.format_dates, first, dates.LEAST)
+    to.function("searchsorted", algorithms, "searchsorted", _searchsorted, (1,))
     to.function("accumulate", nanops, "na_accum_func", _na_accum_func, first)
     to.function("diff", algorithms, "diff", _diff, first)
     to.method("round_times", TimelikeOps, "_round", _round_times, first)
@@ -269,16 +291,23 @@ def _patch(to) -> None:
         to.function(f"rolling_{how}", aggregations, f"roll_{how}", _roll(how), first)
     to.method("rolling", rolling.BaseWindow, "_apply", _rolling_apply, first)
     to.method("window_bounds", FixedWindowIndexer, "get_window_bounds", _window_bounds, "num_values")
-    to.method("str_isna", pd.arrays.StringArray, "isna", _str_isna, first)
+    to.method("str_isna", pd.arrays.StringArray, "isna", _str_isna, first, text.LEAST)
     to.method("value_counts", pd.arrays.StringArray, "value_counts", _str_value_counts, first)
-    to.method("str_compare", pd.arrays.StringArray, "_cmp_method", _str_compare, first)
+    to.method("str_compare", pd.arrays.StringArray, "_cmp_method", _str_compare, first, text.LEAST)
     to.method("str_map", BaseStringArray, "_str_map", _str_map, first)
-    to.method("str_len", ObjectStringArrayMixin, "_str_len", _str_len, first)
-    to.method("str_len", StringMethods, "len", _accessor_len, first)
+    to.method("str_len", ObjectStringArrayMixin, "_str_len", _str_len, first, text.LEAST)
+    to.method("str_len", StringMethods, "len", _accessor_len, first, text.LEAST)
     to.method("str_result", StringMethods, "_wrap_result", _accessor_result)
-    to.method("str_contains", ObjectStringArrayMixin, "_str_contains", _str_contains, first)
-    to.method("str_startswith", ObjectStringArrayMixin, "_str_startswith", _str_affix(1), first)
-    to.method("str_endswith", ObjectStringArrayMixin, "_str_endswith", _str_affix(2), first)
+    text.original["_str_contains"] = ObjectStringArrayMixin._str_contains
+    to.method("str_contains", ObjectStringArrayMixin, "_str_contains", _str_contains, first, text.LEAST)
+    for attr, native in text.natives.items():
+        text.original[attr] = getattr(ObjectStringArrayMixin, attr)
+        to.method(attr[1:], ObjectStringArrayMixin, attr, native, first, text.LEAST)
+    for attr, native in (("extract", text.extract), ("split", text.split)):
+        text.original[attr] = getattr(StringMethods, attr)
+        to.method(f"str_{attr}", StringMethods, attr, native, first, text.LEAST)
+    to.method("str_startswith", ObjectStringArrayMixin, "_str_startswith", _str_affix(1), first, text.LEAST)
+    to.method("str_endswith", ObjectStringArrayMixin, "_str_endswith", _str_affix(2), first, text.LEAST)
     to.method("ufunc", NDFrame, "__array_ufunc__", _array_ufunc, first)
     to.method("groupby", ops.WrappedCythonOp, "_call_cython_op", _group_op, (1,))
     to.cached("dropped_na", ops.BaseGrouper, "has_dropped_na", _has_dropped_na, first)
@@ -1803,6 +1832,52 @@ def _nanmax(values, *, axis=None, skipna=True, mask=None):
     return _reduce(kernels.nanmax, _finish_extreme, values, axis, skipna, mask, int_op=2)
 
 
+def _nanquantile(values, qs, *, na_value, mask, interpolation):
+    """Quantiles of the rows of a block by selection. numpy puts each one
+    between its two neighbours, so that its rounding stays."""
+    if interpolation != "linear" or not _is_plain(values) or values.ndim != 2 or values.shape[1] < MIN_ELEMENTS:
+        return NotImplemented
+    if values.dtype != np.float64 and values.dtype != np.int64 or qs.dtype != np.float64 or not len(qs):
+        return NotImplemented
+    missing = mask.any()
+    if missing and values.dtype.kind != "f":
+        return NotImplemented
+    result = np.empty((len(qs), len(values)))
+    for k, row in enumerate(values):
+        if missing and mask[k].any():
+            row = row[~mask[k]]
+            if not len(row):
+                result[:, k] = na_value
+                continue
+        places = (len(row) - 1) * qs
+        lower = np.floor(places).astype(np.int64)
+        if lower.min() < 0 or places.max() > len(row) - 1:
+            return NotImplemented
+        both = np.unique(np.concatenate([lower, np.minimum(lower + 1, len(row) - 1)]))
+        found = kernels.order_statistics(np.ascontiguousarray(row), both.tolist())
+        for j, (place, low) in enumerate(zip(places, lower)):
+            at = np.searchsorted(both, low)
+            result[j, k] = np.quantile(found[at : at + 2], place - low)
+    return result
+
+
+def _searchsorted(arr, value, side="left", sorter=None):
+    """Places of many numbers among few or many bounds."""
+    if isinstance(value, (pd.Series, pd.Index)):
+        value = value._values
+    if sorter is not None or side not in ("left", "right") or not _is_plain(value) or not _is_plain(arr):
+        return NotImplemented
+    if value.ndim != 1 or arr.ndim != 1 or value.size < MIN_ELEMENTS or not arr.size:
+        return NotImplemented
+    if value.dtype.kind not in "if" or arr.dtype.kind not in "if" or value.dtype.itemsize != 8 or arr.dtype.itemsize != 8:
+        return NotImplemented
+    dtype = np.result_type(arr, value)
+    arr, value = np.ascontiguousarray(arr, dtype=dtype), np.ascontiguousarray(value, dtype=dtype)
+    if not (arr[1:] >= arr[:-1]).all() or arr[0] != arr[0]:
+        return NotImplemented
+    return kernels.place_among(value, arr, side == "right")
+
+
 def _isna_array(values):
     """NaN / NaT mask of a plain float or datetime array in one parallel pass."""
     if not _is_plain(values) or values.size < MIN_ELEMENTS:
@@ -2047,7 +2122,7 @@ def _strings(array):
     """The objects of a NaN-flavoured string array, or None."""
     if type(array) is not pd.arrays.StringArray or array.dtype.na_value is not np.nan:
         return None
-    return _objects(array)
+    return _objects(array, text.LEAST)
 
 
 def _accessor_result(self, result, name=None, expand=None, fill_value=np.nan, returns_string=True, dtype=None):
@@ -2123,13 +2198,13 @@ def _str_affix(op):
 
 
 def _str_contains(self, pat, case=True, flags=0, na=pd.api.extensions.no_default, regex=True):
-    if not case or flags or type(pat) is not str or (regex and not _REGEX_CHARS.isdisjoint(pat)):
-        return NotImplemented
+    if case is not True or flags or type(pat) is not str or (regex and not _REGEX_CHARS.isdisjoint(pat)):
+        return text.contains(self, pat, case, flags, na, regex)
     return _str_predicate(self, 3, pat, na)
 
 
 def _str_isna(self):
-    values = _objects(self)
+    values = _objects(self, text.LEAST)
     result = None if values is None else kernels.str_isna(values)
     return NotImplemented if result is None else result
 

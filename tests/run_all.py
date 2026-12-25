@@ -7,12 +7,14 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORES = os.cpu_count() or 1
-JOBS = [("allocator_test.py", {}), ("threads_test.py", {})]
+JOBS = [("allocator_test.py", {}), ("threads_test.py", {}), ("steps_test.py", {})]
 JOBS += [("fast_numbers_test.py", {}, str(i), "2") for i in range(2)]
 JOBS += [("fast_numbers_test.py", {"TURBOPAN_BITS": "1"}, str(i), "2") for i in range(2)]
 JOBS += [("packs_test.py", env) for env in ({}, {"TURBOPAN_PACKS": "0"}, {"TURBOPAN_BITS": "1"})]
 JOBS += [("pandas_parity_test.py", env, f"{i}/4") for env in ({}, {"TURBOPAN_CLUSTER_ROWS": "1"}) for i in range(4)]
 JOBS += [("rows_parity_test.py", env) for env in ({}, {"TURBOPAN_CLUSTER_ROWS": "1"}, {"TURBOPAN_THREADS": "2"})]
+JOBS += [("text_parity_test.py", {}, arg) for arg in ("patterns", "0/2", "1/2")]
+JOBS += [("columns_parity_test.py", env) for env in ({}, {"TURBOPAN_THREADS": "2"})]
 
 
 def run(job):

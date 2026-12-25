@@ -182,6 +182,16 @@ bool roll(Roll op, const double* values, std::int64_t n, const std::int64_t* sta
 void roll_fixed(Roll op, const double* values, std::int64_t n, std::int64_t window, std::int64_t start_shift,
                 std::int64_t end_shift, std::int64_t min_periods, int ddof, double* out);
 
+// The values at the places at[0] <= at[1] <= ... of the sorted column, which
+// holds no NaN. float64 or int64; places from 0 to n - 1.
+void order_statistics(const double* values, std::int64_t n, const std::vector<std::int64_t>& at, double* out);
+void order_statistics(const std::int64_t* values, std::int64_t n, const std::vector<std::int64_t>& at, std::int64_t* out);
+
+// How many of the ascending bounds lie before each value: those below it, or
+// with `right` also those equal to it. A NaN comes after all bounds.
+void place_among(const double* values, std::int64_t n, const double* bounds, std::int64_t count, bool right, std::int64_t* out);
+void place_among(const std::int64_t* values, std::int64_t n, const std::int64_t* bounds, std::int64_t count, bool right, std::int64_t* out);
+
 enum class DateField { Year, Month, Day, Hour, Minute, Second, DayOfWeek, DayOfYear, Quarter, DaysInMonth };
 // Calendar field of timestamps counted in 1/ticks_per_second seconds since
 // 1970; -1 for INT64_MIN (NaT).
