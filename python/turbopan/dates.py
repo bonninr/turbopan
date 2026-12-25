@@ -181,6 +181,7 @@ def _first(values):
 
 
 _YEAR_FIRST = re.compile(r"[0-9]{4}[-/. ]?([0-9]{2})")
+_WHOLE_DATE = re.compile(r"[0-9]{4}[-/.](?:0[1-9]|1[0-2])[-/.][0-9]{2}(?![0-9])")
 _NUMBERS = re.compile(r"([0-9]{1,2})[-/. ]([0-9]{1,2})[-/. ][0-9]")
 _MONTH = re.compile(r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)", re.IGNORECASE)
 
@@ -196,6 +197,26 @@ def _as_told(text, dayfirst) -> bool:
     return found is not None and int(found[2 if dayfirst else 1]) <= 12
 
 
+def parts_of(format):
+    """The format for text_dates, or None where that takes no dates of it or a zone."""
+    parts = _parts(format)
+    return None if parts is None or ("z", "") in parts else parts
+
+
+@functools.lru_cache(maxsize=256)
+def _guess_shape(shape):
+    return guess_datetime_format(shape)
+
+
+def _guess(text, dayfirst):
+    """guess_datetime_format, once for all texts that begin with the year and
+    the month and look the same: which digits follow makes no difference."""
+    if not dayfirst and _WHOLE_DATE.match(text):
+        shape = re.sub("[0-9]", "1", text)
+        return _guess_shape(f"20{shape[2:]}")
+    return guess_datetime_format(text, dayfirst=dayfirst)
+
+
 def format_of(values, dayfirst=False):
     """The format of a column of texts that pandas would guess without a
     warning, or None."""
@@ -203,7 +224,7 @@ def format_of(values, dayfirst=False):
     # The format of the first text that is not missing is that of all.
     if first is None or first in _NAT_TEXTS or not _as_told(first, dayfirst):
         return None
-    return guess_datetime_format(first, dayfirst=dayfirst)
+    return _guess(first, dayfirst)
 
 
 def _read(values, format, errors="raise", utc=False):

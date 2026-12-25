@@ -2,9 +2,12 @@
 // Python frames in between.
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <cstring>
 #include <vector>
 
+#include "object_kernels.h"
 #include "small_steps.h"
 
 namespace turbopan_py {
@@ -146,8 +149,179 @@ extern "C" inline PyObject* step_item(PyObject*, PyObject* const* args, Py_ssize
   return PySequence_GetItem(values.get(), PyLong_AsSsize_t(place));
 }
 
+// (the values of dicts with string keys as an object array of a row for each
+// key, the keys in the order in which they first come); NaN where a dict has no
+// such key. None when a record is not a dict or a key not a string.
+inline py::object record_grid(const py::list& records, const py::object& missing) {
+  const Py_ssize_t n = PyList_GET_SIZE(records.ptr());
+  py::list keys;
+  py::dict places;
+  std::vector<PyObject*> order;  // borrowed from keys
+  bool even = true;              // every record has the keys of the first, in its order
+  for (Py_ssize_t i = 0; i < n; ++i) {
+    PyObject* record = PyList_GET_ITEM(records.ptr(), i);
+    if (!PyDict_CheckExact(record)) return py::none();
+    PyObject *key = nullptr, *value = nullptr;
+    Py_ssize_t at = 0;
+    std::size_t k = 0;
+    for (; PyDict_Next(record, &at, &key, &value); ++k) {
+      if (k < order.size() && order[k] == key) continue;
+      if (!PyUnicode_CheckExact(key)) return py::none();
+      PyObject* place = PyDict_GetItemWithError(places.ptr(), key);
+      if (!place) {
+        if (PyErr_Occurred()) throw py::error_already_set();
+        if (i) even = false;
+        const Held made(PyLong_FromSize_t(order.size()));
+        if (!made || PyDict_SetItem(places.ptr(), key, made.get()) < 0) throw py::error_already_set();
+        keys.append(py::reinterpret_borrow<py::object>(key));
+        order.push_back(key);
+      } else if (PyLong_AsSize_t(place) != k) {
+        even = false;
+      }
+    }
+    even = even && k == order.size();
+  }
+  const auto width = static_cast<Py_ssize_t>(order.size());
+  NewObjects result({width, n});
+  if (!result.ok()) return py::none();
+  PyObject** out = result.items();
+  if (!even) std::fill(out, out + width * n, missing.ptr());
+  for (Py_ssize_t i = 0; i < n; ++i) {
+    PyObject *key = nullptr, *value = nullptr;
+    Py_ssize_t at = 0, k = 0;
+    for (PyObject* record = PyList_GET_ITEM(records.ptr(), i); PyDict_Next(record, &at, &key, &value); ++k) {
+      const Py_ssize_t row = even || (k < width && order[static_cast<std::size_t>(k)] == key) ? k : PyLong_AsSsize_t(PyDict_GetItemWithError(places.ptr(), key));
+      out[row * n + i] = value;
+    }
+  }
+  for (Py_ssize_t i = 0; i < width * n; ++i) Py_INCREF(out[i]);
+  return py::make_tuple(result.finish(), keys);
+}
+
+// A copy of a contiguous array of numbers or objects, on several threads.
+inline py::object copy_array(const py::array& values) {
+  const auto bytes = static_cast<std::int64_t>(values.nbytes());
+  const auto* from = static_cast<const char*>(values.data());
+  const std::vector<py::ssize_t> shape(values.shape(), values.shape() + values.ndim());
+  if (!(values.flags() & py::array::c_style)) return py::none();
+  constexpr std::int64_t kPiece = 1 << 18;
+  if (values.dtype().kind() == 'O') {
+#ifdef Py_GIL_DISABLED
+    return py::none();
+#endif
+    NewObjects result(shape);
+    if (!result.ok()) return py::none();
+    PyObject** out = result.items();
+    turbopan::parallel_for(values.size(), 1 << 14, [&](std::int64_t lo, std::int64_t hi) {
+      std::memcpy(static_cast<void*>(out + lo), from + lo * 8, static_cast<std::size_t>(hi - lo) * 8);
+      RefAdder refs;
+      for (std::int64_t i = lo; i < hi; ++i) refs.add(out[i]);
+    });
+    return result.finish();
+  }
+  py::array out(values.dtype(), shape);
+  auto* to = static_cast<char*>(out.mutable_data());
+  {
+    py::gil_scoped_release nogil;
+    turbopan::parallel_for((bytes + kPiece - 1) / kPiece, 1, [&](std::int64_t lo, std::int64_t hi) {
+      std::memcpy(to + lo * kPiece, from + lo * kPiece, static_cast<std::size_t>(std::min(hi * kPiece, bytes) - lo * kPiece));
+    });
+  }
+  return out;
+}
+
+// The items of a 1-D array one after the other, each made when it is asked
+// for, as map(values.item, range(values.size)) gives them.
+struct Items {
+  PyObject_HEAD
+  PyObject* values;
+  const char* data;
+  Py_ssize_t at, size, step;
+  char kind;  // f, i, h (int32), b, O, or 0 for those that numpy makes
+};
+
+inline PyObject* items_next(PyObject* self) {
+  auto* it = reinterpret_cast<Items*>(self);
+  if (!it->values) return nullptr;
+  if (it->at >= it->size) {
+    Py_CLEAR(it->values);
+    return nullptr;
+  }
+  const char* const p = it->data + it->at * it->step;
+  const Py_ssize_t at = it->at++;
+  switch (it->kind) {
+    case 'f': return PyFloat_FromDouble(*reinterpret_cast<const double*>(p));
+    case 'i': return PyLong_FromLongLong(*reinterpret_cast<const std::int64_t*>(p));
+    case 'h': return PyLong_FromLong(*reinterpret_cast<const std::int32_t*>(p));
+    case 'b': return PyBool_FromLong(*reinterpret_cast<const bool*>(p));
+    case 'O': {
+      PyObject* o = *reinterpret_cast<PyObject* const*>(p);
+      return Py_NewRef(o ? o : Py_None);
+    }
+    default: {
+      static PyObject* const item = PyUnicode_InternFromString("item");
+      const Held place(PyLong_FromSsize_t(at));
+      return place ? PyObject_CallMethodOneArg(it->values, item, place.get()) : nullptr;
+    }
+  }
+}
+
+inline PyTypeObject* items_type() {
+  static PyTypeObject* const type = [] {
+    static PyType_Slot slots[] = {
+        {Py_tp_iter, reinterpret_cast<void*>(PyObject_SelfIter)},
+        {Py_tp_iternext, reinterpret_cast<void*>(items_next)},
+        {Py_tp_dealloc, reinterpret_cast<void*>(+[](PyObject* self) {
+           PyTypeObject* const type = Py_TYPE(self);
+           Py_XDECREF(reinterpret_cast<Items*>(self)->values);
+           type->tp_free(self);
+           Py_DECREF(type);
+         })},
+        {0, nullptr}};
+    static PyType_Spec spec = {"turbopan._core.Items", sizeof(Items), 0, Py_TPFLAGS_DEFAULT, slots};
+    PyObject* made = PyType_FromSpec(&spec);
+    if (!made) throw py::error_already_set();
+    return reinterpret_cast<PyTypeObject*>(made);
+  }();
+  return type;
+}
+
+inline py::object items(const py::array& values) {
+  if (values.ndim() != 1) throw py::value_error("items: expected one dimension");
+  auto* it = PyObject_New(Items, items_type());
+  if (!it) throw py::error_already_set();
+  it->values = values.inc_ref().ptr();
+  it->data = static_cast<const char*>(values.data());
+  it->at = 0, it->size = values.shape(0), it->step = values.strides(0);
+  const char kind = values.dtype().kind();
+  const auto width = values.itemsize();
+  const bool aligned = values.flags() & py::detail::npy_api::NPY_ARRAY_ALIGNED_, native = values.dtype().byteorder() == '=' || values.dtype().byteorder() == '|';
+  it->kind = 0;
+  if (aligned && native) {
+    if (kind == 'f' && width == 8) it->kind = 'f';
+    if (kind == 'i' && width == 8) it->kind = 'i';
+    if (kind == 'i' && width == 4) it->kind = 'h';
+    if (kind == 'b') it->kind = 'b';
+    if (kind == 'O') it->kind = 'O';
+  }
+  return py::reinterpret_steal<py::object>(reinterpret_cast<PyObject*>(it));
+}
+
+// Whether every item of a list is a str, float, int, bool or None itself.
+inline bool only_plain(const py::list& values) {
+  for (Py_ssize_t i = 0; i < PyList_GET_SIZE(values.ptr()); ++i) {
+    PyObject* o = PyList_GET_ITEM(values.ptr(), i);
+    if (!PyUnicode_CheckExact(o) && !PyFloat_CheckExact(o) && !PyLong_CheckExact(o) && !PyBool_Check(o) && o != Py_None) return false;
+  }
+  return true;
+}
+
 inline void bind_record_kernels(py::module_& m) {
   m.def("make_records", &make_records, py::arg("names"), py::arg("columns"));
+  m.def("record_grid", &record_grid, py::arg("records"), py::arg("missing"));
+  m.def("copy_array", &copy_array, py::arg("values"));
+  m.def("items", &items, py::arg("values"));
+  m.def("only_plain", &only_plain, py::arg("values"));
   static PyMethodDef item = {"step_item", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(step_item)), METH_FASTCALL | METH_KEYWORDS, nullptr};
   PyObject* made = PyCFunction_New(&item, nullptr);
   if (!made) throw py::error_already_set();

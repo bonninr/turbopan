@@ -12,10 +12,11 @@
 #include <vector>
 
 #include "turbopan/buffer.h"
+#include "turbopan/text.h"
 
 namespace turbopan::csv {
 
-enum class Type { Int64, Float64, Bool, Text, None };  // None: left out
+enum class Type { Int64, Float64, Bool, Text, Date, None };  // None: left out
 
 // The rows of one part of a text column, as codes into ScannedColumn::strings.
 struct TextPart {
@@ -49,16 +50,21 @@ struct Scanned {
 };
 
 struct ScanOptions {
-  enum Way : std::uint8_t { Usual, Leave, AsText };  // AsText: texts, whatever they look like
+  // AsText: texts, whatever they look like. AsDate: int64 as algo::read_date
+  // gives them for the format in `dates`; the file is refused if one has another.
+  enum Way : std::uint8_t { Usual, Leave, AsText, AsDate };
   bool header = true;    // false: the first line is a row, and the names are empty
   std::int64_t skip = 0;  // lines before the first one that counts
   std::vector<std::string> missing;  // spellings of missing values besides the usual ones, none of a number
   std::vector<Way> columns;          // empty: Usual for all
+  std::vector<std::vector<algo::DatePart>> dates;  // for each column, or empty
   bool flat = false;
 };
 
-// The fields of the first line that counts.
-bool scan_head(const std::string& path, char delimiter, std::int64_t skip, std::vector<std::string>& fields, std::string& why);
+// The fields of the first lines that count: of one, or of two and then the
+// second may be missing.
+bool scan_head(const std::string& path, char delimiter, std::int64_t skip, std::vector<std::string>& fields,
+               std::vector<std::string>* second, std::string& why);
 
 // False, with the reason in `why`, when the file is not of the supported
 // shape. Missing values are the empty field and the usual spellings (NA, NaN,

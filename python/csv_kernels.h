@@ -10,6 +10,7 @@
 
 #include "turbopan/csv_scan.h"
 #include "object_kernels.h"
+#include "text_kernels.h"
 
 namespace turbopan_py {
 
@@ -113,27 +114,33 @@ inline py::object text_list(const std::vector<std::string>& texts) {
   return out;
 }
 
-// The fields of the first line after `skip` lines, or None.
+// The fields of the first two lines after `skip` lines, none for the second
+// where it is missing; or None.
 inline py::object csv_head(const std::string& path, const std::string& delimiter, std::int64_t skip) {
-  std::vector<std::string> fields;
+  std::vector<std::string> fields, second;
   std::string why;
-  if (delimiter.size() != 1 || !turbopan::csv::scan_head(path, delimiter[0], skip, fields, why)) return py::none();
-  return text_list(fields);
+  if (delimiter.size() != 1 || !turbopan::csv::scan_head(path, delimiter[0], skip, fields, &second, why)) return py::none();
+  const py::object names = text_list(fields), others = text_list(second);
+  if (names.is_none() || others.is_none()) return py::none();
+  return py::make_tuple(names, others);
 }
 
 // (names, columns, whether all is ASCII) or the reason why the file needs a
 // full parser. With `flat`, a text column is (bytes, offsets, codes) as
 // string_column_kernels.h reads them, without str objects. `ways`: for each
-// column 0, 1 to leave it out (None) or 2 for texts only.
+// column 0, 1 to leave it out (None), 2 for texts only or 3 for dates, whose
+// format stands in `dates`: int64 as text_dates gives them.
 inline py::object scan_csv(const std::string& path, const std::string& delimiter, bool flat, bool header, std::int64_t skip,
-                           const std::vector<std::string>& missing, const std::vector<int>& ways) {
+                           const std::vector<std::string>& missing, const std::vector<int>& ways,
+                           const std::vector<DateFormat>& dates) {
   if (delimiter.size() != 1) return py::str("delimiter");
   turbopan::csv::ScanOptions options;
   options.flat = flat, options.header = header, options.skip = skip, options.missing = missing;
   for (const int way : ways) {
-    if (way < 0 || way > 2) throw py::value_error("scan_csv: unknown way");
+    if (way < 0 || way > 3 || (way == 3 && dates.size() != ways.size())) throw py::value_error("scan_csv: unknown way");
     options.columns.push_back(static_cast<turbopan::csv::ScanOptions::Way>(way));
   }
+  for (const DateFormat& format : dates) options.dates.push_back(date_parts(format));
 #ifdef Py_GIL_DISABLED
   return py::str("not available without the GIL");
 #endif
@@ -171,7 +178,8 @@ inline py::object scan_csv(const std::string& path, const std::string& delimiter
       columns.append(std::move(text));
       continue;
     }
-    const py::dtype type = column.type == turbopan::csv::Type::Int64     ? py::dtype::of<std::int64_t>()
+    const bool whole = column.type == turbopan::csv::Type::Int64 || column.type == turbopan::csv::Type::Date;
+    const py::dtype type = whole                                         ? py::dtype::of<std::int64_t>()
                            : column.type == turbopan::csv::Type::Float64 ? py::dtype::of<double>()
                                                                     : py::dtype::of<bool>();
     columns.append(buffer_to_numpy(std::move(column.values), type, {scanned.rows}));
@@ -187,7 +195,8 @@ inline py::object scan_csv(const std::string& path, const std::string& delimiter
 inline void bind_csv_kernels(py::module_& m) {
   m.def("csv_head", &csv_head, py::arg("path"), py::arg("delimiter") = ",", py::arg("skip") = 0);
   m.def("scan_csv", &scan_csv, py::arg("path"), py::arg("delimiter") = ",", py::arg("flat") = false, py::arg("header") = true,
-        py::arg("skip") = 0, py::arg("missing") = std::vector<std::string>(), py::arg("ways") = std::vector<int>());
+        py::arg("skip") = 0, py::arg("missing") = std::vector<std::string>(), py::arg("ways") = std::vector<int>(),
+        py::arg("dates") = std::vector<DateFormat>());
 }
 
 }  // namespace turbopan_py

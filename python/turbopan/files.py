@@ -19,7 +19,7 @@ from pandas.core.internals.managers import BlockManager
 
 from . import build, dates
 from ._core import kernels
-from .arrays import factorize_objects
+from .arrays import NAT, factorize_objects
 from .fast_strings import FastStringArray
 
 # ---------------------------------------------------------------------------
@@ -28,28 +28,28 @@ from .fast_strings import FastStringArray
 
 # The options with one value that the scanner implements.
 _DEFAULTS = {
-    "converters": (None,),
-    "true_values": (None,),
-    "false_values": (None,),
-    "skipinitialspace": (False,),
-    "skipfooter": (0,),
-    "nrows": (None,),
-    "keep_default_na": (True,),
-    "na_filter": (True,),
-    "skip_blank_lines": (True,),
-    "thousands": (None,),
-    "decimal": (".",),
-    "lineterminator": (None,),
-    "quotechar": ('"',),
-    "quoting": (0,),
-    "doublequote": (True,),
-    "escapechar": (None,),
-    "comment": (None,),
-    "encoding_errors": ("strict",),
-    "dialect": (None,),
-    "float_precision": (None,),
-    "storage_options": (None,),
-    "dtype_backend": (no_default,),
+    "converters": None,
+    "true_values": None,
+    "false_values": None,
+    "skipinitialspace": False,
+    "skipfooter": 0,
+    "nrows": None,
+    "keep_default_na": True,
+    "na_filter": True,
+    "skip_blank_lines": True,
+    "thousands": None,
+    "decimal": ".",
+    "lineterminator": None,
+    "quotechar": '"',
+    "quoting": 0,
+    "doublequote": True,
+    "escapechar": None,
+    "comment": None,
+    "encoding_errors": "strict",
+    "dialect": None,
+    "float_precision": None,
+    "storage_options": None,
+    "dtype_backend": no_default,
 }
 # Options that _wishes looks at, and those without an effect on the result of a
 # whole-file read.
@@ -62,10 +62,6 @@ _NUMBERS = {
     **{kind.__name__: np.dtype(kind) for kind in (np.int8, np.int16, np.int32, np.int64, np.float32, np.float64)},
     **{kind: np.dtype(kind) for kind in (np.int8, np.int16, np.int32, np.int64, np.float32, np.float64)},
 }  # fmt: skip
-
-
-def _is_default(value, allowed) -> bool:
-    return any(value is a or (type(value) is type(a) and value == a) for a in allowed)
 
 
 class _Wishes:
@@ -81,7 +77,11 @@ def _is_number_like(x) -> bool:
 def wishes(kwds):
     """The options as _Wishes, or None where the scanner does not know one."""
     for name, value in kwds.items():
-        if name not in _IGNORED and name not in _LOOKED_AT and not (name in _DEFAULTS and _is_default(value, _DEFAULTS[name])):
+        if name in _DEFAULTS:
+            default = _DEFAULTS[name]
+            if value is not default and (type(value) is not type(default) or value != default):
+                return None
+        elif name not in _IGNORED and name not in _LOOKED_AT:
             return None
     delimiter = kwds.get("delimiter", ",")
     if type(delimiter) is not str or len(delimiter) != 1 or not delimiter.isascii():
@@ -167,20 +167,39 @@ def _places(chosen, names, among):
     return found
 
 
-def frame(filepath, kwds, flat):
-    """The file as pandas reads it, or None when the scanner does not take it."""
-    w = wishes(kwds)
-    if w is None or not using_string_dtype():
+def _dated(w, names, kept):
+    """The places of the index and of the columns with dates, or None."""
+    index = None
+    if w.index is not None:
+        index = _places([w.index], names, kept)
+        if index is None or index[0] not in kept:
+            return None
+        index = index[0]
+    if type(w.dates) is not list:
+        return index, [index] if w.dates and index is not None else []
+    if any(type(x) is int for x in w.dates) and (index is not None or w.usecols is not None or type(names[0]) is int):
+        return None
+    dated = _places(w.dates, names, kept)
+    if dated is None or not set(dated) <= set(kept) or len(set(dated)) < len(dated):
+        return None
+    return index, dated
+
+
+def frame(filepath, w, kwds, flat):
+    """The file as pandas reads it, or None when the scanner does not take it.
+    w: the wishes(kwds)."""
+    if not using_string_dtype():
         return None
     text_dtype = pd.StringDtype(na_value=np.nan)  # what pandas infers for text
     if text_dtype.storage != "python":
         return None
     delimiter = kwds.get("delimiter", ",")
-    ways, kept, kinds, raw = [], None, {}, None
-    if w.usecols is not None or w.dtype is not None:
-        raw = kernels.csv_head(filepath, delimiter, w.skip)
-        if raw is None or (w.names is not None and len(w.names) != len(raw)):
+    ways, kept, kinds, formats = [], None, {}, []
+    if w.usecols is not None or w.dtype is not None or w.dates:
+        head = kernels.csv_head(filepath, delimiter, w.skip)
+        if head is None or (w.names is not None and len(w.names) != len(head[0])):
             return None
+        raw, values = head if w.header else (head[0], head[0])
         names = w.names or (_header(raw) if w.header else list(range(len(raw))))
         if names is None:
             return None
@@ -198,8 +217,19 @@ def frame(filepath, kwds, flat):
                 kinds[names.index(name)] = kind
         chosen = set(kept)
         ways = [1 if k not in chosen else 2 if kinds.get(k) in (str, "str") else 0 for k in range(len(names))]
+        if w.dates:
+            found = _dated(w, names, kept)
+            if found is None or not kinds.keys().isdisjoint(found[1]):
+                return None
+            formats = [[]] * len(names)
+            for k in found[1]:
+                # Dates are read from the file where the first of them tells the format.
+                format = w.format or (dates.format_of(values[k : k + 1], w.dayfirst) if len(values) == len(names) else None)
+                parts = format and dates.parts_of(format)
+                ways[k] = 3 if parts else 2
+                formats[k] = parts or []
     simple = w.index is None and not w.dates and w.dtype is None
-    found = kernels.scan_csv(filepath, delimiter, flat and simple, w.header, w.skip, w.missing, ways)
+    found = kernels.scan_csv(filepath, delimiter, flat and simple, w.header, w.skip, w.missing, ways, formats)
     if isinstance(found, str):
         return None  # the reason
     raw, columns, ascii = found
@@ -211,26 +241,16 @@ def frame(filepath, kwds, flat):
     kept = list(range(len(names))) if kept is None else kept
     array_type = text_dtype.construct_array_type()
 
-    index = None
-    if w.index is not None:
-        index = _places([w.index], names, kept)
-        if index is None or index[0] not in kept or index[0] in kinds:
-            return None
-        index = index[0]
-    dated = []
-    if type(w.dates) is list:
-        if any(type(x) is int for x in w.dates) and (index is not None or w.usecols is not None or type(names[0]) is int):
-            return None
-        dated = _places(w.dates, names, kept)
-        if dated is None or not set(dated) <= set(kept) or len(set(dated)) < len(dated):
-            return None
-    elif w.dates and index is not None:
-        dated = [index]
-    if not kinds.keys().isdisjoint(dated):
+    found = _dated(w, names, kept)
+    if found is None or found[0] in kinds:
         return None
+    index, dated = found
     for k in dated:
-        if columns[k].dtype != object:
-            return None
+        if ways[k] == 3:
+            if (columns[k] == NAT).all():
+                return None  # of another unit
+            columns[k] = columns[k].view("M8[us]")
+            continue
         format = w.format or dates.format_of(columns[k], w.dayfirst)
         made = None if format is None else dates._read(columns[k], format)
         if made is None or made[1] is not None:
@@ -310,7 +330,8 @@ def read(filepath, kwds, flat=False):
     _ready.frame = None
     if ready is not None and ready[0] is kwds:
         return NotImplemented if ready[1] is None else ready[1]
-    made = frame(filepath, kwds, flat)
+    w = wishes(kwds)
+    made = None if w is None else frame(filepath, w, kwds, flat)
     return NotImplemented if made is None else made
 
 
@@ -325,7 +346,10 @@ def can_read(filepath_or_buffer, kwds, flat=False):
     if readers.is_file_like(filepath_or_buffer):
         return NotImplemented
     filepath = readers.stringify_path(filepath_or_buffer)
-    if type(filepath) is not str or "://" in filepath or wishes(kwds) is None:
+    if type(filepath) is not str or "://" in filepath:
+        return NotImplemented
+    w = wishes(kwds)
+    if w is None:
         return NotImplemented
     compression = kwds.get("compression", "infer")
     if type(compression) is not str and compression is not None:
@@ -339,7 +363,7 @@ def can_read(filepath_or_buffer, kwds, flat=False):
         return NotImplemented
     if kwds.get("engine") not in ("c", None) or kwds.get("iterator") or kwds.get("chunksize") is not None or not kwds.get("low_memory", True):
         return NotImplemented
-    made = frame(filepath, kwds, flat)
+    made = frame(filepath, w, kwds, flat)
     _ready.frame = (kwds, made)
     return NotImplemented if made is None else True
 

@@ -42,7 +42,7 @@ from pandas.core.window.expanding import Expanding
 from pandas.core.window.rolling import Rolling
 
 from ._core import kernels
-from . import arith, build, dates, direct, fast_frames, fast_numbers, files, groups, labels, lists, memory, numbers, packs, steps, text, totals
+from . import arith, build, dates, direct, fast_frames, fast_numbers, files, groups, labels, lists, memory, numbers, packs, records, steps, text, totals
 from .arrays import ANY, MIN_ELEMENTS, NAT
 from .arrays import box_like as _box_like
 from .arrays import factorize_objects as _factorize_objects
@@ -324,7 +324,7 @@ def _patch(to) -> None:
     for attr, native in (("extract", text.extract), ("split", text.split)):
         text.original[attr] = getattr(StringMethods, attr)
         to.method(f"str_{attr}", StringMethods, attr, native, first, text.LEAST)
-    for module in (lists, numbers, files, dates):
+    for module in (lists, numbers, files, dates, records):
         module.patch(to)
     to.method("str_startswith", ObjectStringArrayMixin, "_str_startswith", _str_affix(1), first, text.LEAST)
     to.method("str_endswith", ObjectStringArrayMixin, "_str_endswith", _str_affix(2), first, text.LEAST)

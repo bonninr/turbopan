@@ -843,6 +843,20 @@ const char* convert(const std::vector<Token>& tokens, std::size_t /*width*/, std
   return nullptr;
 }
 
+// A column of dates, or the reason why it is not one.
+const char* convert_dates(const std::vector<Token>& tokens, std::size_t column, i64* out, const Chunk& chunk, Spellings more,
+                          const std::vector<algo::DatePart>& format) {
+  const algo::TextNumber read = algo::read_date(format);
+  const Token* t = tokens.data() + column * static_cast<std::size_t>(chunk.rows);
+  for (i64 r = 0; r < chunk.rows; ++r) {
+    const Token& k = t[r];
+    if (k.escaped) return "date";
+    out[r] = is_missing(k.data, k.length, more) ? algo::kTextMissing : read(std::string_view(k.data, k.length));
+    if (out[r] == algo::kTextLeft) return "date";
+  }
+  return nullptr;
+}
+
 // A read-only view of a whole file.
 class Mapping {
  public:
@@ -931,18 +945,21 @@ const char* read_head(Scan& head, bool small, std::vector<std::string>& names) {
 
 }  // namespace
 
-bool scan_head(const std::string& path, char delimiter, i64 skip, std::vector<std::string>& fields, std::string& why) {
+bool scan_head(const std::string& path, char delimiter, i64 skip, std::vector<std::string>& fields,
+               std::vector<std::string>* second, std::string& why) {
+  constexpr i64 kBytes = 1 << 16;
   std::ifstream file(std::filesystem::path(std::u8string(path.begin(), path.end())), std::ios::binary);
-  std::string text(static_cast<std::size_t>(kChunkBytes), '\0');
-  file.read(text.data(), kChunkBytes);
+  std::string text(static_cast<std::size_t>(kBytes), '\0');
+  file.read(text.data(), kBytes);
   const i64 size = file.gcount();
   text.resize(static_cast<std::size_t>(size));
   text.append(static_cast<std::size_t>(kPad), '\n');
   const char* const end = text.data() + size;
   const char* const start = skip_lines(text.data(), end, skip);
   Scan head{start, end, delimiter};
-  const char* reason = start ? read_head(head, size < kChunkBytes, fields) : "header";
+  const char* reason = start ? read_head(head, size < kBytes, fields) : "header";
   if (reason) why = reason;
+  else if (second && read_head(head, size < kBytes, *second)) second->clear();
   return !reason;
 }
 
@@ -999,6 +1016,7 @@ bool scan_file(const std::string& path, char delimiter, Scanned& out, std::strin
   const char* const end = text + size;
   if (head.p >= end) return fail("no rows");
   if (!options.columns.empty() && options.columns.size() != width) return fail("columns");
+  if (!options.dates.empty() && options.dates.size() != width) return fail("columns");
   const auto way = [&](std::size_t k) { return options.columns.empty() ? ScanOptions::Usual : options.columns[k]; };
 
   // Cut at the first line end outside quotes in each block: an even number of
@@ -1092,6 +1110,10 @@ bool scan_file(const std::string& path, char delimiter, Scanned& out, std::strin
       const bool as_text = way(k) == ScanOptions::AsText;
       ScannedColumn& column = out.columns[k];
       char* values = static_cast<char*>(column.values.data()) + chunk.first_row * 8;
+      if (way(k) == ScanOptions::AsDate) {
+        if ((reason = convert_dates(tokens, k, reinterpret_cast<i64*>(values), chunk, more, options.dates[k]))) break;
+        continue;
+      }
       if (flat) {
         reason = convert(tokens, width, k, values, chunk, more, as_text,
                          static_cast<std::int32_t*>(column.flat_codes.data()) + chunk.first_row,
@@ -1116,6 +1138,10 @@ bool scan_file(const std::string& path, char delimiter, Scanned& out, std::strin
     if (way(k) == ScanOptions::Leave) {
       column = ScannedColumn();
       column.type = Type::None;
+      continue;
+    }
+    if (way(k) == ScanOptions::AsDate) {
+      column.type = Type::Date;
       continue;
     }
     std::uint8_t seen = 0;
