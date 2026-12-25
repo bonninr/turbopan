@@ -229,7 +229,7 @@ def _patch(to) -> None:
     from pandas.core.apply import Apply
     from pandas.core.array_algos import quantile, take, transforms
     from pandas.core.arrays.datetimelike import DatetimeLikeArrayMixin, TimelikeOps
-    from pandas.core.arrays import period, timedeltas
+    from pandas.core.arrays import categorical, period, timedeltas
     from pandas.core.arrays.string_ import BaseStringArray
     from pandas.core.computation import expressions
     from pandas.core.dtypes import astype, missing
@@ -361,6 +361,8 @@ def _patch(to) -> None:
     to.method("group_values", GroupBy, "_cython_agg_general", groups.aggregate)
     to.cached("group_runs", ops.BaseGrouper, "is_monotonic", groups.is_monotonic)
     to.method("group_shift", GroupBy, "shift", groups.shift)
+    to.method("group_describe", GroupBy, "describe", direct.describe_groups)
+    to.function("level", categorical, "factorize_from_iterable", groups.level_of)
     to.method("group_cumsum", generic.SeriesGroupBy, "_cython_transform", groups.cython_transform)
     to.method("named_method", Apply, "apply_str", groups.apply_str)
     to.method("group_counts", GroupBy, "size", groups.size)
@@ -398,6 +400,7 @@ def _patch(to) -> None:
     to.method("dot", pd.DataFrame, "dot", tables.dot)
     to.function("period_field", period, "get_period_field_arr", dates.period_field, (1,), dates.LEAST)
     to.function("timedelta_days", timedeltas, "get_timedelta_days", dates.timedelta_days, first, dates.LEAST)
+    to.method("total_seconds", pd.arrays.TimedeltaArray, "total_seconds", dates.total_seconds, first, dates.LEAST)
     to.method("date_difference", DatetimeLikeArrayMixin, "_sub_datetimelike", dates.difference, first, dates.LEAST)
     to.property("date_objects", pd.arrays.DatetimeArray, "date", dates.date_objects, first, dates.LEAST)
     to.function("date_names", fields, "get_date_name_field", dates.names_of_dates, first, dates.LEAST)
@@ -505,6 +508,7 @@ def _watch_arrays(to, NDFrame):
 
         for name in ("__name__", "__qualname__", "__doc__", "__module__"):
             setattr(wrapper, name, getattr(function, name, None))
+        wrapper.__signature__ = inspect.signature(function)
         to.set(cls, attr, wrap(wrapper))
 
     for cls, attr in ((pd.Series, "values"), (pd.Series, "array"), (pd.DataFrame, "values")):
@@ -537,7 +541,7 @@ def _watch_writes(to, managers, Block):
             packs.forget(self._block)
         return NotImplemented
 
-    def of_inplace(self, inplace):
+    def of_inplace(self, inplace, *_, **__):
         if inplace and packs.any_made():
             packs.forget(self)
         return NotImplemented
@@ -867,6 +871,8 @@ def _isin(comps, values):
         return NotImplemented
     if type(values) not in (list, np.ndarray) or not len(values):
         return NotImplemented
+    if comps.dtype.kind in "iu" and comps.dtype.itemsize < 8:
+        comps = comps.astype(np.int64)
     if comps.dtype == np.int64:
         if type(values) is list:
             if not all(type(v) is int and -(2**63) <= v < 2**63 for v in values):
@@ -1547,7 +1553,7 @@ def _series_arith(self, other, op):
         return NotImplemented
     if swapped:
         left, right = right, left
-    manager = fast_numbers.combine(code, left, right, fast_numbers._raw_axes(self._mgr)[0].view())
+    manager = fast_numbers.combine(code, left, right, fast_numbers._raw_axes(self._mgr)[0])
     if manager is None:
         return NotImplemented
     return _wrap_result(self, other, manager)
@@ -1579,7 +1585,9 @@ def _series_logic(self, other, op):
     if type(self) is not pd.Series or type(other) is not pd.Series:
         return NotImplemented
     code = {"and_": 0, "or_": 1}.get(op.__name__)
-    manager = None if code is None else fast_numbers.join_flags(code, self._mgr, other._mgr)
+    if code is None or not fast_numbers.same_rows(self._mgr, other._mgr):
+        return NotImplemented
+    manager = fast_numbers.join_flags(code, self._mgr, other._mgr)
     return NotImplemented if manager is None else _wrap_result(self, other, manager)
 
 

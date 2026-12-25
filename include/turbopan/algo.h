@@ -250,6 +250,9 @@ bool period_field(DateField field, bool months, const std::int64_t* periods, std
 bool date_differences(const std::int64_t* a, const std::int64_t* b, std::int64_t step, std::int64_t n, std::int64_t* out);
 // How many whole units, rounded down, lie in each value; 0 for NaT.
 void whole_units(const std::int64_t* values, std::int64_t n, std::int64_t unit, std::int64_t* out);
+// The seconds of durations in ticks: the whole ones, rounded down, and what is
+// left; NaN for NaT. False for one beyond 2^53 ticks.
+bool total_seconds(const std::int64_t* values, std::int64_t n, std::int64_t ticks, double* out);
 
 // The medians of windows [start, end) that move on, NaN with less than `least`
 // numbers. False for windows that do not, or are too long for this way.

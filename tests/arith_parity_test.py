@@ -51,6 +51,8 @@ for n in (0, 1, 3, 10, 891, 60_000):
         calls.append(("index", lambda t=t, op=op: op(t["f"], pd.Index(t["fn"]))))
         calls.append(("logic", lambda t=t, op=op: op(t["f"] > 20, t["fn"] < 40)))
         calls.append(("logic other rows", lambda t=t, odd=odd, op=op: op(t["f"] > 20, odd["fn"] < 40)))
+        calls.append(("logic rows named anew", lambda t=t, odd=odd, op=op: op(t[t["id"] > 2]["f"] > 20, odd[t["id"].to_numpy() > 2]["fn"] < 40)))
+        calls.append(("logic of one filter", lambda t=t, op=op: op(*(lambda x: (x["f"] > 20, x.set_axis(np.arange(len(x)) * 2)["fn"] < 40))(t[t["id"] > 2]))))
         calls.append(("logic missing", lambda t=t, op=op: op(t["f"] > 20, t["fn"])))
         for x in ("f", 1, 1.0, None, ("a", 1), np.nan, pd.NA, pd.Timestamp("2020")):
             calls.append((f"name {x}", lambda t=t, op=op, x=x: op(t["f"].rename(x), t["fn"].rename(x))))

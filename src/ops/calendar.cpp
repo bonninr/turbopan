@@ -80,4 +80,29 @@ void whole_units(const i64* values, i64 n, i64 unit, i64* out) {
   });
 }
 
+bool total_seconds(const i64* values, i64 n, i64 ticks, double* out) {
+  constexpr i64 kExact = i64{1} << 53;
+  const auto unit = static_cast<double>(ticks);
+  std::atomic<bool> small{true};
+  parallel_for(n, 1 << 14, [&](i64 lo, i64 hi) {
+    bool fits = true;
+    for (i64 i = lo; i < hi; ++i) {
+      const i64 v = values[i];
+      if (v == kNaT) {
+        out[i] = std::numeric_limits<double>::quiet_NaN();
+        continue;
+      }
+      fits &= v <= kExact && v >= -kExact;
+      const auto x = static_cast<double>(v);
+      auto whole = static_cast<double>(static_cast<i64>(x / unit));  // every step is exact below 2^53
+      double rest = x - whole * unit;
+      if (rest < 0) whole -= 1, rest += unit;
+      if (rest >= unit) whole += 1, rest -= unit;
+      out[i] = whole + rest / unit;
+    }
+    if (!fits) small = false;
+  });
+  return small;
+}
+
 }  // namespace turbopan::algo

@@ -667,6 +667,7 @@ def unstack(self, level=-1, fill_value=None, sort=True):
     table[cells] = values
     table = table.reshape(width, height)
     if len(rows) < height:
+        rows = pd.unique(of)  # with labels of no row, pandas numbers the others as they come
         table = table[:, rows]
     names = across._view()
     names.name = index.names[level]

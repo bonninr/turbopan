@@ -285,7 +285,7 @@ class NewObjects {
   py::array finish() {
     if (!count_) return py::array(py::dtype("O"), shape_);
     PyObject** at = items();
-    const py::capsule owner(held_.release(), "turbopan.objects", [](void* p) {
+    const py::capsule owner(held_.release(), kObjectsCapsule, [](void* p) {
       const std::unique_ptr<Held> held(static_cast<Held*>(p));
       drop_objects(static_cast<PyObject**>(held->memory.data()), held->count);
     });

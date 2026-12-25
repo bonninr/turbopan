@@ -1,5 +1,6 @@
 """Everyday calls on whole frames: columns by name, sorts, merges, frames below
 each other, tables with totals, dates taken apart, functions for each group."""
+import operator
 import sys
 
 import numpy as np
@@ -141,6 +142,10 @@ def add(n):
             (f"flat {key}", lambda key=key: tuple(getattr(t.groupby(key, as_index=False, observed=True, sort=s)[c], how)() for s in (True, False) for c in ("f", "id", "fn", "small") for how in ("mean", "sum", "max", "first", "std"))),
             (f"flat {key} agg", lambda key=key: (t.groupby(key, as_index=False, observed=True).agg({"f": "mean", "id": "sum"}), t.groupby(key, as_index=False, observed=True, sort=False).agg(a=("f", "max"), b=("gaps", "count")))),
         ]
+    for key, left in {"a few": [5, 1, 4], "all but one": [6, 2, 5, 0, 1, 3], "none": range(7)}.items():
+        for turn in (0, 1):
+            index = pd.MultiIndex([list("cab"), list("tuvwxyz")], [np.repeat([1, 0, 2], len(left)), np.tile(list(left), 3)], names=["p", "q"])
+            calls.append((f"unstack {key} unused {turn}", lambda index=index, turn=turn: (pd.Series(np.arange(len(index)), index).unstack(turn), pd.Series(np.arange(len(index)) * 0.5, index)[1:].unstack(turn))))
     calls.append(("unstack twice", lambda: pd.concat([t.set_index(["sex", "text"])["f"]] * 2).unstack()))
     for id_vars, value_vars in (("text", ["f", "fn"]), (["text", "when"], ["id", "small"]), (["id"], ["f", "small"]), ("id", "f"), (None, ["f", "wide"]), ("text", ["f", "gaps"]), ("cat", ["f"]), ("nowhere", ["f"]), (["gaps"], None)):
         x = t if value_vars else t[["gaps", "f", "fn"]]
@@ -153,6 +158,41 @@ def add(n):
 
     calls = []
     when = t["when"]
+    calls = []
+    for op in ("eq", "ne", "lt", "le", "gt", "ge"):
+        for name, other in {"shifted": when.shift(), "itself": when, "stamp": pd.Timestamp("2020-06-01 12:00"), "text": "2020-06-01", "fine": pd.Timestamp("2020-06-01 12:00:00.000000001"), "NaT": pd.NaT, "zoned": pd.Timestamp("2020-06-01", tz="UTC"), "words": "soon", "seconds": when.astype("M8[s]")}.items():
+            calls.append((f"when {op} {name}", lambda op=op, other=other: getattr(when, op)(other)))
+            calls.append((f"when {op} {name} operator", lambda op=op, other=other: getattr(operator, op)(when, other)))
+    for column, wanted in (("text", ["Mr"]), ("text", ["Mr", "Mrs", "no"]), ("text", ["Mr", "Mrs", "Miss", "a", "b", "c"]), ("text", []), ("gaps", ["Mr", None]), ("id", [1, 5, 10**9]), ("id", list(range(0, 5_000, 3))), ("id", [2**62, -(2**62), 3, 4, 5, 6, 7, 8, 9, 10]), ("neg", t["id"]), ("id", t["neg"]), ("i32", [1, 2, 3]), ("i32", list(range(100))), ("i32", [2**40, 1])):
+        calls.append((f"isin {column} {len(wanted)}", lambda column=column, wanted=wanted: t[column].isin(wanted)))
+    group("compare", n, calls)
+
+    def assigned(*changes):
+        """A frame after some columns were set, and the frames they came from."""
+        u = t.copy()
+        for name, value in changes:
+            u[name] = value(u) if callable(value) else value
+        first = u.copy()
+        if len(u):
+            u.iloc[0, 0] = u.iloc[-1, 0]
+        return first, u, t[["f", "id", "text"]], [str(x) for x in u.dtypes]
+
+    calls = [
+        (name, lambda changes=changes: assigned(*changes))
+        for name, changes in {
+            "new": [("new", lambda u: u["f"] * 2), ("more", lambda u: u["text"]), ("newer", lambda u: u["new"] + 1)],
+            "over": [("f", lambda u: u["id"]), ("f", lambda u: u["text"]), ("text", lambda u: u["fn"]), ("when", lambda u: u["when"].dt.date)],
+            "arrays": [("a", np.arange(n)), ("b", np.arange(n) > 3), ("f", np.arange(n) / 3), ("c", np.arange(n).astype("M8[D]")), ("d", np.array(["x"] * n, dtype=object))],
+            "scalars": [("a", 1), ("b", "x"), ("f", None), ("c", 1.5), ("d", pd.NaT)],
+            "other rows": [("a", t["f"][::-1]), ("b", t["f"][: n // 2]), ("c", t["f"].reset_index(drop=True))],
+            "wrong length": [("a", np.arange(n + 1))],
+            "extension": [("a", lambda u: u["cat"]), ("b", lambda u: u["Int"]), ("cat", lambda u: u["Int"]), ("Int", lambda u: u["when"])],
+            "shared": [("a", t["f"]), ("id", t["f"]), ("a", lambda u: u["id"])],
+            "odd names": [(5, t["f"]), (("a", "b"), t["f"]), ("f", t["id"])],
+            "many": [(f"n{k}", t["f"]) for k in range(105)],
+        }.items()
+    ]
+    group("assign", n, calls)
     units = {"us": when, "ns": when.astype("datetime64[ns]"), "s": when.astype("datetime64[s]"), "gaps": when.where(t["small"] > 1), "old": when - pd.Timedelta(days=40_000), "zone": when.dt.tz_localize("Europe/Madrid", ambiguous="NaT", nonexistent="NaT") if n else when}
     for unit, x in units.items():
         for name in ("year", "month", "day", "hour", "minute", "dayofweek", "dayofyear", "quarter", "is_month_end", "is_year_start", "days_in_month", "date", "time"):
@@ -162,6 +202,8 @@ def add(n):
             (f"{unit} days", lambda x=x: ((x - x.min()).dt.days, (x.max() - x).dt.days, (x - x[::-1].to_numpy() if x.dt.tz is None else x - x).dt.days)),
             (f"{unit} less", lambda x=x: (x - pd.Timestamp("2020-03-01", tz=x.dt.tz), x - x.shift(), x.diff())),
             (f"{unit} by date", lambda x=x: (t.groupby(x.dt.date)["f"].mean(), t.groupby([x.dt.date, "sex"])["id"].sum())),
+            (f"{unit} long", lambda x=x: ((x - x.min()) * 7 + pd.Timedelta(123_456_789, "us")).dt.total_seconds()),
+            (f"{unit} back", lambda x=x: ((x.min() - x) / 3).dt.total_seconds()),
             (f"{unit} seconds", lambda x=x: ((x - x.min()).dt.total_seconds(), (x - x.min()).dt.seconds)),
         ]
         if x.dt.tz is None:

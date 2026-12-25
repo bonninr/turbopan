@@ -211,5 +211,71 @@ for n in (1, 2, 30, 891, 60_000):
     for k in range(0, len(calls), 200):
         case(f"resample {n} from {k}", lambda calls=calls[k : k + 200]: attempts(calls), exact=EXACT if n < 16_000 else APPROX)
 
+# a time step among several keys
+def with_levels(x):
+    index = x.index
+    levels = index.levels if isinstance(index, pd.MultiIndex) else [index]
+    return x, [(str(k.dtype), getattr(k, "freqstr", None), list(map(str, k[:400]))) for k in levels]
+
+
+for n in (1, 40, 3_000, 90_000):
+    r = np.random.default_rng(n)
+    when = pd.Timestamp("2023-11-28 13:00") + pd.to_timedelta(r.integers(0, 90 * 86400, n), "s")
+    t = pd.DataFrame({"when": when, "land": r.choice(["b", "a", "d", "c"], n), "k": r.integers(0, 5, n), "x": r.normal(size=n), "y": r.integers(0, 99, n)})
+    t["gone"] = t["when"].where(t["k"] > 0)
+    calls = []
+    for step in ("MS", "ME", "W", "D", "7D", "6h", "QE", "2MS") if n < 50_000 else ("MS", "W", "6h"):
+        for more in ({}, {"closed": "right"}, {"label": "right", "closed": "left"}) if n < 50_000 else ({},):
+            by = ["land", pd.Grouper(key="when", freq=step, **more)]
+            for how in ("sum", "mean", "count", "max", "nunique"):
+                calls.append((f"{step} {how} {more}", lambda t=t, by=by, how=how: with_levels(getattr(t.groupby(by)["x"], how)())))
+            calls += [
+                (f"{step} unstack {more}", lambda t=t, by=by: with_levels(t.groupby(by)["y"].sum().unstack(0))),
+                (f"{step} flat {more}", lambda t=t, by=by: with_levels(t.groupby(by, as_index=False)["y"].sum())),
+                (f"{step} frame {more}", lambda t=t, by=by: with_levels(t.groupby(by[::-1])[["x", "y"]].agg({"x": "min", "y": ["max", "sum"]}))),
+                (f"{step} rest {more}", lambda t=t, by=by: with_levels(t.drop(columns="gone").groupby(by).max())),
+                (f"{step} unsorted {more}", lambda t=t, by=by: with_levels(t.groupby(by, sort=False)["y"].sum())),
+                (f"{step} transform {more}", lambda t=t, by=by: with_levels(t.groupby(by)["x"].transform("mean"))),
+                (f"{step} numbers {more}", lambda t=t, by=by: (with_levels(t.groupby(by).ngroup()), t.groupby(by).ngroups, with_levels(t.groupby(by).size()))),
+                (f"{step} alone {more}", lambda t=t, by=by: with_levels(t.groupby(by[1:])["x"].sum())),
+            ]
+        if n < 50_000:
+            by = ["k", pd.Grouper(key="when", freq=step)]
+            calls += [
+                (f"{step} parts", lambda t=t, by=by: tuple((str(k), v) for k, v in t.groupby(by))),
+                (f"{step} groups", lambda t=t, by=by: {str(k): list(v) for k, v in t.groupby(by).groups.items()}),
+                (f"{step} indices", lambda t=t, by=by: {str(k): list(v) for k, v in t.groupby(by).indices.items()}),
+                (f"{step} apply", lambda t=t, by=by: with_levels(t.groupby(by)["x"].apply(lambda s: s.iloc[-1]))),
+            ]
+        calls += [
+            (f"{step} gone", lambda t=t, step=step: with_levels(t.groupby(["land", pd.Grouper(key="gone", freq=step)])["x"].sum())),
+            (f"{step} not there", lambda t=t, step=step: t.groupby(["land", pd.Grouper(key="no", freq=step)])["x"].sum()),
+            (f"{step} of the index", lambda t=t, step=step: with_levels(t.set_index("when").groupby([pd.Grouper(freq=step), "land"])["x"].sum())),
+            (f"{step} two", lambda t=t, step=step: with_levels(t.groupby([pd.Grouper(key="when", freq=step), pd.Grouper(key="land")])["x"].sum())),
+            (f"{step} twice", lambda t=t, step=step: with_levels(t.groupby([pd.Grouper(key="when", freq=step), pd.Grouper(key="when", freq="YS")])["x"].sum())),
+        ]
+    case(f"time step among keys {n}", lambda calls=calls: attempts(calls), exact=EXACT if n < 16_000 else APPROX)
+
+# bins of days, hours, minutes
+for n, more in ((1, {}), (3_000, {}), (3_000, {"unit": "ns"}), (3_000, {"start": "1969-12-28 23:17:05", "unit": "s"}), (90_000, {})):
+    rows = pd.date_range(**{"start": "2021-01-30 23:52:17", "periods": n, "freq": "47s", **more})
+    t = pd.DataFrame({"f": np.random.default_rng(n).normal(size=n), "id": np.arange(n)}, index=rows)
+    calls = []
+    for step in ("D", "7D", "h", "5h", "min", "15min", "90s", "s", "500ms"):
+        for options in ({}, {"closed": "left"}, {"closed": "right"}, {"label": "right"}, {"closed": "right", "label": "right"}, {"origin": "start"}, {"origin": "epoch"}, {"offset": "3min"}):
+            calls.append((f"{step} {options}", lambda t=t, step=step, options=options: labelled(t.resample(step, **options).agg({"f": "mean", "id": "max"}))))
+        calls.append((f"{step} ohlc", lambda t=t, step=step: labelled(t["f"].resample(step).ohlc())))
+        calls.append((f"{step} mixed", lambda t=t, step=step: labelled(t[::-1]["f"].resample(step).sum())))
+        calls.append((f"{step} by", lambda t=t, step=step: t.groupby([pd.Grouper(freq=step), t["id"] % 3])["f"].sum()))
+    case(f"clock {n} {more}", lambda calls=calls: attempts(calls), "time_bins", exact=EXACT if n < 16_000 else APPROX)
+
+# windows of two columns on several threads
+rng = np.random.default_rng(5)
+x, y = pd.Series(rng.normal(size=90_000)), pd.Series(rng.normal(size=90_000))
+for window in (5, 1000, 60_000):
+    for how in ("corr", "cov"):
+        case(f"rolling {how} {window}", lambda window=window, how=how: getattr(x.rolling(window), how)(y), exact=APPROX)
+        case(f"rolling {how} {window} gaps", lambda window=window, how=how: getattr(x.where(x > -1).rolling(window, min_periods=2), how)(y), exact=APPROX)
+
 if __name__ == "__main__":
     sys.exit(main(*inputs))

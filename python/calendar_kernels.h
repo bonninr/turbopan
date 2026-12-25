@@ -60,6 +60,19 @@ inline py::array whole_units(const Int64Array& values, std::int64_t unit) {
   return buffer_to_numpy(std::move(out), py::dtype::of<std::int64_t>(), {n});
 }
 
+inline py::object total_seconds(const Int64Array& values, std::int64_t ticks) {
+  if (values.ndim() != 1 || ticks < 1) throw py::value_error("total_seconds: expected a 1-D array and a unit");
+  const std::int64_t *v = values.data(), n = values.size();
+  Buffer out = output_buffer(n, 8);
+  bool ok = false;
+  {
+    py::gil_scoped_release nogil;
+    ok = algo::total_seconds(v, n, ticks, static_cast<double*>(out.data()));
+  }
+  if (!ok) return py::none();
+  return buffer_to_numpy(std::move(out), py::dtype::of<double>(), {n});
+}
+
 // datetime.date objects of timestamps, one object for the rows of a day that
 // lie near each other. `nat` stands for NaT. None beyond the years 1 to 9999.
 inline py::object date_objects(const Int64Array& values, std::int64_t ticks_per_day, const py::object& nat) {
@@ -245,6 +258,7 @@ inline void bind_calendar_kernels(py::module_& m) {
   m.def("period_field", &period_field, py::arg("periods"), py::arg("field"), py::arg("months"));
   m.def("date_differences", &date_differences, py::arg("a"), py::arg("b"));
   m.def("whole_units", &whole_units, py::arg("values"), py::arg("unit"));
+  m.def("total_seconds", &total_seconds, py::arg("values"), py::arg("ticks"));
   m.def("date_objects", &date_objects, py::arg("values"), py::arg("ticks_per_day"), py::arg("nat"));
   m.def("distinct_objects", &distinct_objects, py::arg("values"), py::arg("most"));
   m.def("roll_median", &roll_median, py::arg("values"), py::arg("start"), py::arg("end"), py::arg("least"));

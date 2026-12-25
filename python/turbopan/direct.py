@@ -15,7 +15,8 @@ import functools
 import numpy as np
 import pandas as pd
 from pandas.core.dtypes.dtypes import CategoricalDtype
-from pandas.core.groupby.ops import WrappedCythonOp
+from pandas.core.groupby.generic import SeriesGroupBy
+from pandas.core.groupby.ops import BaseGrouper, WrappedCythonOp
 from pandas.core.indexes.api import default_index
 from pandas.core.internals.managers import BlockManager
 from pandas.core.reshape import pivot, tile
@@ -94,6 +95,28 @@ def describe(self, percentiles=None, include=None, exclude=None):
         order = np.argsort(places)
         places, table = places[order], table[order]
     return frame_of(table, _stat_names(tuple(shares.tolist()))._view(), self.columns.take(places))
+
+
+def describe_groups(self, percentiles=None, include=None, exclude=None):
+    """SeriesGroupBy.describe of numbers: a row for each group from its rows."""
+    grouper = self._grouper
+    if type(self) is not SeriesGroupBy or percentiles is not None or include is not None or exclude is not None:
+        return NotImplemented
+    if not self.as_index or not self.sort or type(grouper) is not BaseGrouper or not 0 < grouper.ngroups <= 1 << 14:
+        return NotImplemented
+    obj, ids, index = self.obj, grouper.ids, grouper.result_index
+    values = obj._values
+    if type(obj) is not pd.Series or not plain(obj) or not is_numbers(values) or type(index) is not pd.Index or ids.dtype != np.int64:
+        return NotImplemented
+    counts = np.bincount(ids[ids >= 0], minlength=grouper.ngroups)
+    if len(counts) != len(index) or not counts.all():
+        return NotImplemented
+    values = values[np.argsort(ids, kind="stable")[len(ids) - counts.sum() :]][None, :]
+    ends = np.cumsum(counts).tolist()
+    rows = [kernels.describe(values[:, a:b], _QUARTERS) for a, b in zip([0, *ends], ends)]
+    if any(row is None for row in rows):
+        return NotImplemented
+    return frame_of(np.ascontiguousarray(np.concatenate(rows).T), index, _stat_names(tuple(_QUARTERS.tolist()))._view())
 
 
 # ---------------------------------------------------------------------------

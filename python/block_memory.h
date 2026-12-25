@@ -113,7 +113,7 @@ class KnownReferences {
   static bool has_memory(PyObject* array) {
     PyObject* base = array_base(array);
     if (!base) return (py::detail::array_proxy(array)->flags & py::detail::npy_api::NPY_ARRAY_OWNDATA_) != 0;
-    if (PyCapsule_CheckExact(base)) return PyCapsule_IsValid(base, kBufferCapsule) != 0;
+    if (PyCapsule_CheckExact(base)) return PyCapsule_IsValid(base, kBufferCapsule) || PyCapsule_IsValid(base, kObjectsCapsule);
     if (PyMemoryView_Check(base)) {  // unpickled
       if (Py_REFCNT(base) != 1) return false;
       base = PyMemoryView_GET_BUFFER(base)->obj;

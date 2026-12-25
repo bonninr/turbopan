@@ -18,7 +18,7 @@ SHARDS = {"direct": 3, "groups": 5, "windows": 3, "arith": 3, "small": 3, "frame
 JOBS += [(f"{name}_parity_test.py", env, f"{i}/{n}") for name, n in SHARDS.items() for env in ({}, {"TURBOPAN_THREADS": "2"}) for i in range(n)]
 JOBS += [("csv_parity_test.py", {})]
 JOBS += [("random_calls_test.py", {}, f"{i}/4") for i in range(4)]
-JOBS += [(name, {"TURBOPAN_DEFER": "0"}, f"{i}/4") for name in ("random_calls_test.py",) for i in range(4)]
+JOBS += [("random_calls_test.py", env, f"{i}/4") for env in ({"TURBOPAN_DEFER": "0"}, {"TEST_LAZY": "1"}) for i in range(4)]
 JOBS += [("columns_parity_test.py", env) for env in ({}, {"TURBOPAN_THREADS": "2"})]
 
 

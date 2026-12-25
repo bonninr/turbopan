@@ -43,6 +43,16 @@ for n in (0, 1, 2, 5, 10, 129, 891, 5_000, 70_000):
             for more, options in odd.items():
                 calls.append((f"{key} {how} {more}", lambda t=t, key=key, how=how, options=options: getattr(t.groupby(key, **options)["fn"], how)()))
                 calls.append((f"{key} {how} {more} frame", lambda t=t, key=key, how=how, options=options: getattr(t.groupby(key, **options)[["fn", "id"]], how)()))
+        for t2, more in ((t, ""), (ordered, " ordered")):
+            for name, fn in {
+                "shift": lambda g: g.shift(), "shift back": lambda g: g.shift(-3), "diff": lambda g: g.diff(), "cumsum": lambda g: g.cumsum(),
+                "describe": lambda g: g.describe(), "min": lambda g: g.min(), "prod": lambda g: g.prod(min_count=2),
+            }.items():  # fmt: skip
+                for column in ("fn", "id", "f", "when"):
+                    if column != "when" or name in ("shift", "shift back", "diff", "min"):
+                        calls.append((f"{key} {name} {column}{more}", lambda t=t2, key=key, fn=fn, column=column: fn(t[:20_000].groupby(key)[column])))
+        calls.append((f"{key} level", lambda t=t, key=key: (lambda x: (x, *x.levels, *x.codes))(pd.MultiIndex.from_arrays([t[key], t["small"]]))))
+        calls.append((f"{key} levels", lambda t=t, key=key: t[["f", "id"]].set_index([t[key], t["few"]]).sort_index(kind="stable")))
         calls.append((f"{key} is", lambda t=t, key=key: described(t.groupby(key))))
         calls.append((f"{key} is unsorted", lambda t=t, key=key: described(t.groupby(key, sort=False))))
         calls.append((f"{key} is with missing", lambda t=t, key=key: described(t.groupby(key, dropna=False))))

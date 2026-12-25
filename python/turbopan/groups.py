@@ -12,6 +12,7 @@ import inspect
 import numpy as np
 import pandas as pd
 from pandas._libs.lib import no_default
+from pandas.core import resample
 from pandas.core.dtypes.cast import coerce_indexer_dtype
 from pandas.core.dtypes.common import ensure_platform_int
 from pandas.core.dtypes.dtypes import CategoricalDtype
@@ -22,6 +23,7 @@ from pandas.core.indexes.api import default_index
 from pandas.core.internals.managers import BlockManager
 from pandas.core.reshape.concat import _make_concat_multiindex
 
+from . import dates
 from ._core import kernels
 from .arrays import MIN_ELEMENTS, NAT, factorize_objects
 from .build import frame_like, frame_of_columns, index_of, index_of_names, series_of
@@ -61,6 +63,22 @@ def groups_of(values, sort=True):
     return codes, keys if keys.dtype == wide else keys.astype(wide)
 
 
+def level_of(values):
+    """factorize_from_iterable: the codes and the sorted distinct values of a
+    column that becomes a level of an index."""
+    if type(values) in (pd.Series, pd.Index):
+        values = values._values
+    if type(values) not in (np.ndarray, pd.arrays.StringArray) or values.ndim != 1:
+        return NotImplemented
+    found = groups_of(values)
+    if found is None:
+        return NotImplemented
+    codes, keys = found
+    codes = coerce_indexer_dtype(codes, keys)
+    codes.flags.writeable = False
+    return codes, index_of(keys)
+
+
 # ---------------------------------------------------------------------------
 # The keys
 # ---------------------------------------------------------------------------
@@ -75,9 +93,10 @@ def get_grouper(obj, key=None, level=None, sort=True, observed=True, validate=Tr
     kind = type(obj)
     if (kind is not pd.DataFrame and kind is not pd.Series) or level is not None or not validate:
         return NotImplemented
-    keys = key if type(key) is list else [key]
+    listed = type(key) is list
+    keys = key if listed else [key]
     index = obj.index
-    if not keys or (type(key) is list and len(keys) == len(index)):
+    if not keys or (listed and len(keys) == len(index)):
         return NotImplemented
     framed = kind is pd.DataFrame
     if framed:
@@ -92,6 +111,14 @@ def get_grouper(obj, key=None, level=None, sort=True, observed=True, validate=Tr
                 return NotImplemented
             excluded.add(key)
             given.append((obj[key], True))
+            continue
+        if kind is resample.TimeGrouper and listed and framed:
+            groups = dates.known_groups(key, obj)
+            if groups is None:
+                return NotImplemented
+            if key.key is not None:
+                excluded.add(key.key)
+            given.append((groups, False))
             continue
         if kind is pd.Series or kind is pd.Index:
             name = key.name

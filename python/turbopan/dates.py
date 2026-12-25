@@ -20,6 +20,7 @@ from pandas._libs.tslibs.parsing import guess_datetime_format
 from pandas._libs.tslibs.strptime import format_is_iso
 from pandas._libs.tslibs.vectorized import get_resolution
 from pandas.core import resample
+from pandas.core.groupby.ops import BinGrouper
 
 from ._core import kernels
 from .arrays import NAT, objects
@@ -102,19 +103,43 @@ def generate_range(start, end, periods, offset, *, unit):
     return values if values is NotImplemented else [_Stamp(x) for x in values.tolist()]
 
 
-def time_bins(self, ax):
-    """TimeGrouper._get_time_bins for such steps: the dates between the groups,
-    where the rows are cut and the names of the groups."""
+_CLOCK = {offsets.Day: 86400, offsets.Hour: 3600, offsets.Minute: 60, offsets.Second: 1}
+
+
+def _clock_steps(freq, rows, ordered, unit, closed):
+    """The edges of bins of days, hours, minutes or seconds, which count from
+    the midnight before the first row; None if that is not simple."""
+    step, day = freq.n * _CLOCK[type(freq)] * _TICKS[unit], 86400 * _TICKS[unit]
+    first, last = (int(rows[0]), int(rows[-1])) if ordered else (int(rows.min()), int(rows.max()))
+    if freq.n <= 0 or freq.normalize or first < NAT + 2 * (step + day) or last > -(NAT + 2 * (step + day)):
+        return None
+    midnight = first - first % day
+    before, after = (first - midnight) % step, (last - midnight) % step
+    first -= before or (step if closed == "right" else 0)
+    last += step - after if after else 0 if closed == "right" else step
+    count = (last - first) // step + 1
+    return np.arange(count) * step + first if count <= max(10**6, 20 * len(rows)) else None
+
+
+def _time_edges(self, ax):
+    """For a TimeGrouper with such steps: the dates between the groups, where to
+    cut the rows, and the names of the groups; None for pandas to find them."""
     freq, closed, kind = self.freq, self.closed, type(self.freq)
-    if type(ax) is not pd.DatetimeIndex or (kind not in _MONTHS and kind is not offsets.Week) or not len(ax) or ax.tz is not None or ax.hasnans:
-        return NotImplemented
+    clock = kind in _CLOCK
+    if type(ax) is not pd.DatetimeIndex or not (clock or kind in _MONTHS or kind is offsets.Week) or not len(ax) or ax.tz is not None or ax.hasnans:
+        return None
     unit, rows = ax.unit, ax.asi8
-    first, last = resample._get_timestamp_range_edges(
-        ax.min(), ax.max(), freq, unit=unit, closed=closed, origin=self.origin, offset=self.offset
-    )
-    values = _steps(first, last, None, freq, unit)
-    if values is NotImplemented or len(values) < 2:
-        return NotImplemented
+    if clock:
+        if self.offset is not None or type(self.origin) is not str or self.origin != "start_day":
+            return None
+        values = _clock_steps(freq, rows, ax.is_monotonic_increasing, unit, closed)
+    else:
+        first, last = resample._get_timestamp_range_edges(
+            ax.min(), ax.max(), freq, unit=unit, closed=closed, origin=self.origin, offset=self.offset
+        )
+        values = _steps(first, last, None, freq, unit)
+    if values is None or values is NotImplemented or len(values) < 2:
+        return None
 
     def index(x):
         result = pd.DatetimeIndex._simple_new(pd.arrays.DatetimeArray._simple_new(x.view(ax.dtype), ax.dtype), name=ax.name)
@@ -122,16 +147,54 @@ def time_bins(self, ax):
         return result
 
     cuts = between = values
-    if kind is offsets.Week or _MONTHS[kind][1]:  # the last day belongs to the group
+    if not clock and (kind is offsets.Week or _MONTHS[kind][1]):  # the last day belongs to the group
         if closed == "right":
             cuts = values + 86400 * _TICKS[unit] - 1
         if cuts[-2] > rows.max():
             cuts, between = cuts[:-1], values[:-1]
-    bins = lib.generate_bins_dt64(rows, cuts, closed, hasnans=False)
     names = between if closed == "right" else values
     if self.label == "right":
         names = names[1:]
-    return index(between), bins, index(names[: len(bins)])
+    return index(between), cuts, index(names[: len(cuts) - 1])
+
+
+def time_bins(self, ax):
+    """TimeGrouper._get_time_bins."""
+    edges = _time_edges(self, ax)
+    if edges is None:
+        return NotImplemented
+    between, cuts, names = edges
+    return between, lib.generate_bins_dt64(ax.asi8, cuts, self.closed, hasnans=False), names
+
+
+class _Known(pd.Grouper):
+    """Stands for a TimeGrouper whose groups are known."""
+
+    def __init__(self, groups):
+        self.groups = groups
+
+    def _get_grouper(self, obj, validate=True, observed=True):
+        return self.groups, obj
+
+
+def known_groups(self, obj):
+    """The groups of a TimeGrouper that is one of several keys, without sorting
+    the rows of the frame by date; None for pandas to find them."""
+    if self.level is not None or (self.key is not None and self.key not in obj.columns):
+        return None
+    ax = obj.index if self.key is None else pd.Index(obj[self.key], name=self.key)
+    edges = _time_edges(self, ax)
+    if edges is None:
+        return None
+    _, cuts, names = edges
+    rows = ax.asi8
+    ids = kernels.place_among(rows, np.ascontiguousarray(cuts[1:]), self.closed != "right")
+    counts = np.bincount(ids, minlength=len(names))
+    if len(counts) != len(names) or rows.min() < cuts[0]:
+        return None
+    groups = BinGrouper(np.cumsum(counts), names)
+    groups._cache = {"codes_info": ids}
+    return _Known(groups)
 
 
 def _english() -> bool:
@@ -409,6 +472,14 @@ def timedelta_days(values, reso=10):
     if ticks is None or type(values) is not np.ndarray or values.dtype != np.int64 or values.ndim != 1:
         return NotImplemented
     return kernels.whole_units(np.ascontiguousarray(values), 86400 * ticks)
+
+
+def total_seconds(self):
+    ticks = _TICKS_OF_CODE.get(int(self._creso))
+    if ticks is None or self.ndim != 1:
+        return NotImplemented
+    found = kernels.total_seconds(np.ascontiguousarray(self.asi8), ticks)
+    return NotImplemented if found is None else found
 
 
 def difference(self, other):

@@ -1014,7 +1014,7 @@ def compare(op, left, right):
 
 def _flags_manager(scan, condition, like):
     flags = _Flags(scan.kept, scan.n, ((condition,), [0]))
-    return _lazy_single(flags, _raw_axes(like)[-1].view())
+    return _lazy_single(flags, _raw_axes(like)[-1])  # the same Index, as in pandas
 
 
 class _Flags:
@@ -1080,7 +1080,7 @@ def join_flags(op, left, right):
     if len(some) + len(more) > MAX_CONDITIONS:
         return None
     program = [*one, *(x + len(some) if x >= 0 else x for x in other), -2 if op else -1]
-    return _lazy_single(_Flags(a.kept, a.n, (some + more, program)), _raw_axes(left)[0].view())
+    return _lazy_single(_Flags(a.kept, a.n, (some + more, program)), _raw_axes(left)[0])
 
 
 def invert_flags(manager):
@@ -1089,7 +1089,7 @@ def invert_flags(manager):
     if flags is None:
         return None
     conditions, program = flags.clause
-    return _lazy_single(_Flags(flags.kept, flags.n, (conditions, [*program, -3])), _raw_axes(manager)[0].view())
+    return _lazy_single(_Flags(flags.kept, flags.n, (conditions, [*program, -3])), _raw_axes(manager)[0])
 
 
 # ---------------------------------------------------------------------------

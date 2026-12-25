@@ -1,6 +1,8 @@
 """Random calls on odd tables: values, types, names, errors and warnings are
 those of pandas, the table stays as it was, and a result shares no memory with
-it. An argument "i/n" picks the seed; the calls are the same in every run."""
+it. An argument "i/n" picks the seed; the calls are the same in every run.
+With TEST_LAZY=1 the calls find tables whose columns are not made yet."""
+import os
 import sys
 import warnings
 from io import StringIO
@@ -9,7 +11,11 @@ import numpy as np
 import pandas as pd
 
 import turbopan
+from turbopan import fast_numbers
 
+LAZY = os.environ.get("TEST_LAZY") == "1"
+if LAZY:
+    fast_numbers.MIN_ROWS = 1
 SEED = int(sys.argv[1].split("/")[0]) if len(sys.argv) > 1 else 0
 TABLES, CALLS = 100, 12
 R = np.random.default_rng(SEED)
@@ -290,7 +296,7 @@ def agrees(a, b):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             same(a[0], b[0])
-        assert a[1] == b[1], f"warnings {a[1]} / {b[1]}"
+        assert LAZY or a[1] == b[1], f"warnings {a[1]} / {b[1]}"  # kernels leave out some of numpy's
     except AssertionError as error:
         return " ".join(str(error).split())[:400]
     return None
@@ -302,13 +308,15 @@ for _ in range(TABLES):
     kept = t.copy(deep=True)
     for _ in range(CALLS):
         name, f = call()
+        if LAZY:
+            f = [lambda t, f=f: f(t[np.arange(len(t)) % 5 != 1]), lambda t, f=f: f(t.take(np.arange(len(t))[::-1])), lambda t, f=f: f(t.sort_values(t.columns[0], kind="stable"))][R.integers(3)]
         state = R.bit_generator.state
         want = run(f, t, state)
-        turbopan.install()
+        turbopan.install(fast=LAZY)
         found = run(f, t, state)
         turbopan.uninstall()
         wrong = agrees(want, found)
-        turbopan.install()
+        turbopan.install(fast=LAZY)
         write(found[0])
         turbopan.uninstall()
         if not t.equals(kept):

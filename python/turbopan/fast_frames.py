@@ -430,11 +430,22 @@ def _missing_attribute(self, name):
     return getattr(_as_usual(self), name)
 
 
+_SCANNED = frozenset(["sum", "mean", "min", "max", "first", "last"])
+
+
+def _attribute(self, name):
+    """Of a pending group-by: anything but the results of a scan is that of the
+    pandas object, which the kernels for its methods know by its class."""
+    if name in _SCANNED or name.startswith("__"):
+        return object.__getattribute__(self, name)
+    return getattr(_as_usual(self), name)
+
+
 class PendingFrameGroupBy(DataFrameGroupBy):
     """frame.groupby(name) of a lazy frame. sum, mean, min, max, first and
     last scan the source columns; anything else makes it a DataFrameGroupBy first."""
 
-    __getattr__ = _missing_attribute
+    __getattribute__, __getattr__ = _attribute, _missing_attribute
 
     def __getitem__(self, key):
         state = self.__dict__
@@ -456,10 +467,10 @@ class PendingFrameGroupBy(DataFrameGroupBy):
 class PendingSeriesGroupBy(SeriesGroupBy):
     """frame.groupby(name)[column], see PendingFrameGroupBy."""
 
-    __getattr__ = _missing_attribute
+    __getattribute__, __getattr__ = _attribute, _missing_attribute
 
 
-for _how in ("sum", "mean", "min", "max", "first", "last"):
+for _how in sorted(_SCANNED):
     setattr(PendingFrameGroupBy, _how, _aggregation(_how))
     setattr(PendingSeriesGroupBy, _how, _aggregation(_how))
 for _cls, _name in ((PendingFrameGroupBy, "DataFrameGroupBy"), (PendingSeriesGroupBy, "SeriesGroupBy")):
