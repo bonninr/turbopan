@@ -16,10 +16,12 @@ import numpy as np
 import pandas as pd
 from pandas.core.dtypes.dtypes import CategoricalDtype
 from pandas.core.groupby.ops import WrappedCythonOp
+from pandas.core.indexes.api import default_index
 from pandas.core.internals.managers import BlockManager
 from pandas.core.reshape import pivot, tile
 from pandas.io.formats.format import format_percentiles
 
+from . import margins as tables
 from ._core import kernels
 from .arrays import MIN_ELEMENTS
 from .build import frame_of, index_of, index_of_names, series_of
@@ -140,8 +142,10 @@ _LEAST_COUNT = {"mean": -1, "sum": 0, "min": -1, "max": -1}
 def pivot_table(
     data, values=None, index=None, columns=None, aggfunc="mean", fill_value=None, margins=False, dropna=True, margins_name="All", observed=True, sort=True, **kwargs
 ):
-    if not _plain_frame(data) or kwargs or fill_value is not None or margins is not False or dropna is not True or observed is not True or sort is not True:
+    if not _plain_frame(data) or kwargs or fill_value is not None or type(margins) is not bool or dropna is not True or observed is not True or sort is not True:
         return NotImplemented
+    if margins or type(values) is list or (type(index) is list and len(index) > 1):
+        return _pivot_of_several(data, values, index, columns, aggfunc, margins_name if margins else None)
     index = index[0] if type(index) is list and len(index) == 1 else index
     columns = columns[0] if type(columns) is list and len(columns) == 1 else columns
     if type(aggfunc) is not str or aggfunc not in _LEAST_COUNT or values is None or index is None or columns is None:
@@ -180,14 +184,46 @@ def pivot_table(
     return _table(found.reshape(shape), present.reshape(shape), (rows[1], index), (across[1], columns))
 
 
+def _pivot_of_several(data, values, index, columns, aggfunc, total):
+    single = type(values) is not list
+    values, index, columns = (x if type(x) is list else [x] for x in (values, index, columns))
+    if type(aggfunc) is not str or aggfunc not in _LEAST_COUNT or not values or not index or len(columns) != 1 or not len(data):
+        return NotImplemented
+    if any(type(x) is not str or x not in data.columns for x in (*values, *index, *columns)) or not data.columns.is_unique:
+        return NotImplemented
+    found = tables.pivoted(data, values, single, index, columns, aggfunc, total)
+    return NotImplemented if found is None else found
+
+
+def _count_of_several(index, columns, total):
+    """crosstab of lists of Series, or with totals."""
+    index, columns = (x if type(x) is list else [x] for x in (index, columns))
+    keys = [*index, *columns]
+    if not index or len(columns) != 1 or any(type(x) is not pd.Series or not plain(x) for x in keys) or not len(keys[0]):
+        return NotImplemented
+    first = keys[0].index
+    if any(x.index is not first and not (first.is_unique and x.index.equals(first)) for x in keys):
+        return NotImplemented
+    names = [f"row_{k}" if x.name is None else x.name for k, x in enumerate(index)] + ["col_0" if columns[0].name is None else columns[0].name]
+    if any(type(x) is not str for x in names) or len(set(names)) < len(names):
+        return NotImplemented
+    found = tables.counted([x._values for x in index], [columns[0]._values], names, total)
+    return NotImplemented if found is None else found
+
+
 def crosstab(
     index, columns, values=None, rownames=None, colnames=None, aggfunc=None, margins=False, margins_name="All", dropna=True, normalize=False
 ):
-    if type(index) is not pd.Series or type(columns) is not pd.Series or not plain(index) or not plain(columns):
-        return NotImplemented
-    if values is not None or aggfunc is not None or margins is not False or dropna is not True:
+    if values is not None or aggfunc is not None or type(margins) is not bool or dropna is not True:
         return NotImplemented
     if rownames is not None or colnames is not None:
+        return NotImplemented
+    if margins or type(index) is list:
+        table = _count_of_several(index, columns, margins_name if margins else None)
+        if table is NotImplemented or normalize is False:
+            return table
+        return pivot._normalize(table, normalize=normalize, margins=margins, margins_name=margins_name)
+    if type(index) is not pd.Series or type(columns) is not pd.Series or not plain(index) or not plain(columns):
         return NotImplemented
     if index.index is not columns.index and not (index.index.is_unique and index.index.equals(columns.index)):
         return NotImplemented
@@ -211,6 +247,30 @@ def crosstab(
 # ---------------------------------------------------------------------------
 # get_dummies, value_counts
 # ---------------------------------------------------------------------------
+def _of_categories(values):
+    """Codes and categories, which count whether they come up or not."""
+    keys = values.categories
+    return (values.codes.astype(np.int64), keys) if len(values) and keys.dtype != object else None
+
+
+def mode(self, dropna=True):
+    """Series.mode of numbers and text."""
+    if type(self) is not pd.Series or dropna is not True or not plain(self):
+        return NotImplemented
+    values = self._values
+    if type(values) is np.ndarray and values.dtype.char not in "dl":
+        return NotImplemented
+    found = groups_of(values)
+    if found is None or not len(found[1]):
+        return NotImplemented
+    codes, keys = found
+    counts = kernels.group_count(codes, len(keys))
+    keys = keys[counts == counts.max()]
+    if type(keys) is np.ndarray and (keys == 0).any():
+        return NotImplemented  # the sign of the zero that came first
+    return series_of(keys, default_index(len(keys)), self._name)
+
+
 def get_dummies(data, prefix=None, prefix_sep="_", dummy_na=False, columns=None, sparse=False, drop_first=False, dtype=None):
     if type(prefix_sep) is not str or dummy_na is not False or sparse is not False or type(drop_first) is not bool:
         return NotImplemented
@@ -236,7 +296,7 @@ def get_dummies(data, prefix=None, prefix_sep="_", dummy_na=False, columns=None,
     if columns is None:
         columns = []
         for name, kept in zip(data.columns, data.dtypes):
-            if isinstance(kept, pd.StringDtype):
+            if isinstance(kept, (pd.StringDtype, CategoricalDtype)):
                 columns.append(name)
             elif not isinstance(kept, np.dtype) or kept.kind == "O":
                 return NotImplemented
@@ -250,7 +310,7 @@ def get_dummies(data, prefix=None, prefix_sep="_", dummy_na=False, columns=None,
     parts, names = [], []
     for name in columns:
         values = _column(data, name)
-        found = None if values is None else groups_of(values)
+        found = None if values is None else _of_categories(values) if type(values) is pd.Categorical else groups_of(values)
         if found is None or len(found[1]) <= drop_first:
             return NotImplemented
         parts.append(found)

@@ -18,6 +18,10 @@ struct LabelColumn {
 };
 void combine_labels(const std::vector<LabelColumn>& columns, std::int64_t n, bool pass_missing, std::int64_t* out);
 
+// The reverse: the label of every column for ids below 2^52; -1 in all of them for -1.
+void split_labels(const std::int64_t* ids, std::int64_t n, const std::vector<std::int64_t>& sizes,
+                  const std::vector<std::int64_t*>& out);
+
 // Numbers the runs of equal values in a column that never falls, and tells the
 // first row of each. -1 if it falls or a value is NaN.
 std::int64_t number_runs(KeyKind kind, const void* values, std::int64_t n, std::int64_t* codes, Buffer& first_rows);

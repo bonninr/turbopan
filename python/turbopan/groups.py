@@ -11,12 +11,14 @@ import inspect
 
 import numpy as np
 import pandas as pd
+from pandas._libs.lib import no_default
 from pandas.core.dtypes.cast import coerce_indexer_dtype
 from pandas.core.dtypes.common import ensure_platform_int
 from pandas.core.dtypes.dtypes import CategoricalDtype
 from pandas.core.groupby.generic import DataFrameGroupBy, NamedAgg, SeriesGroupBy
 from pandas.core.groupby.grouper import Grouping
 from pandas.core.groupby.ops import BaseGrouper, BinGrouper
+from pandas.core.indexes.api import default_index
 from pandas.core.internals.managers import BlockManager
 from pandas.core.reshape.concat import _make_concat_multiindex
 
@@ -26,6 +28,8 @@ from .build import frame_like, frame_of_columns, index_of, index_of_names, serie
 
 _HOWS = frozenset(["sum", "mean", "min", "max", "median", "std", "var", "first", "last", "prod"])
 _PICKS, _SUMS = frozenset(["first", "last", "min", "max"]), frozenset(["sum", "mean", "std", "var"])
+_RUNS = frozenset(["sum", "mean", "min", "max"])
+_NAN_BITS, _NAT_BITS = 0x7FF8 << 48, 1 << 63
 _NAMED = _HOWS | {"size", "count", "nunique"}
 
 
@@ -179,10 +183,64 @@ def _ends_of_bins(bins, ids, groups, values, last):
     return None if found.dtype.kind == "f" and (found != found).any() else found
 
 
+def is_monotonic(self):
+    """BaseGrouper.is_monotonic"""
+    ids = self.ids
+    return kernels.never_falls(np.ascontiguousarray(ids)) if type(ids) is np.ndarray and ids.dtype == np.int64 and ids.size else NotImplemented
+
+
+def _of_runs(grouper, values, how, min_count, kwargs):
+    """The value of each group where the rows of a group lie together, or None.
+    The sums are those of numpy, which pandas has add up such rows."""
+    if how not in _RUNS or min_count > (how != "sum") or kwargs.get("skipna", True) is not True or set(kwargs) - {"skipna"}:
+        return None
+    ids, groups = grouper.ids, grouper.ngroups
+    if ids.dtype != np.int64 or not groups or not values.size or not grouper.is_monotonic:
+        return None
+    ids, values = np.ascontiguousarray(ids), np.ascontiguousarray(values)
+    if len(ids) >= max(MIN_ELEMENTS, groups << 14):  # few groups: every task takes a part of each
+        result, counts = kernels.group_agg(how, ids, values, groups, int(min_count), 1)
+        return None if result.dtype.kind == "i" and counts.min() < (how != "sum") else result
+    return kernels.group_runs(how, ids, values, groups)
+
+
+def shift(self, periods=1, freq=None, fill_value=no_default, suffix=None):
+    """SeriesGroupBy.shift where the rows of a group lie together."""
+    if type(self) is not SeriesGroupBy or type(periods) is not int or not periods or freq is not None or fill_value is not no_default or suffix:
+        return NotImplemented
+    obj, ids = self.obj, self._grouper.ids
+    values = obj._values
+    times = type(values) in (pd.arrays.DatetimeArray, pd.arrays.TimedeltaArray)
+    if type(obj) is not pd.Series or not plain(obj) or not (times or is_numbers(values)) or ids.dtype != np.int64 or not len(ids):
+        return NotImplemented
+    source = np.ascontiguousarray(values._ndarray if times else values)
+    if not source.dtype.isnative:
+        return NotImplemented
+    found = kernels.shift_runs(np.ascontiguousarray(ids), source.view(np.int64), periods, source.dtype.char == "l", _NAT_BITS if times else _NAN_BITS)
+    if found is None:
+        return NotImplemented
+    found = values._from_backing_data(found.view(source.dtype)) if times else found.view(np.float64)
+    return series_of(found, obj.index, obj._name)
+
+
+def cython_transform(self, how, numeric_only=False, **kwargs):
+    """SeriesGroupBy.cumsum where the rows of a group lie together."""
+    if how != "cumsum" or type(self) is not SeriesGroupBy or kwargs.get("skipna", True) is not True or set(kwargs) - {"skipna"}:
+        return NotImplemented
+    obj, ids = self.obj, self._grouper.ids
+    if type(obj) is not pd.Series or not plain(obj) or not is_numbers(obj._values) or ids.dtype != np.int64 or not len(ids):
+        return NotImplemented
+    found = kernels.cumsum_runs(np.ascontiguousarray(ids), np.ascontiguousarray(obj._values), self._grouper.ngroups)
+    return NotImplemented if found is None else series_of(found, obj.index, obj._name)
+
+
 def _picked(grouper, values, how, min_count, kwargs):
     """The value of each group from the kernel, or None. One of the values is
     the same whichever way it is found, and so are the sums of up to 2^15 rows,
     which one thread adds up in their order."""
+    found = _of_runs(grouper, values, how, min_count, kwargs)
+    if found is not None:
+        return found
     if values.size >= MIN_ELEMENTS or (how not in _PICKS and (how not in _SUMS or values.shape[1] > 1 << 15)):
         return None
     if how in ("sum", "mean") and grouper.is_monotonic:
@@ -206,8 +264,19 @@ def _picked(grouper, values, how, min_count, kwargs):
 def aggregate(self, how, alt=None, numeric_only=False, min_count=-1, **kwargs):
     """GroupBy._cython_agg_general for columns of numbers."""
     kind, grouper = type(self), self._grouper
-    if how not in _HOWS or type(numeric_only) is not bool or type(grouper) not in (BaseGrouper, BinGrouper) or not self.as_index:
+    if how not in _HOWS or type(numeric_only) is not bool or type(grouper) not in (BaseGrouper, BinGrouper):
         return NotImplemented
+    if not self.as_index:
+        if kind is not SeriesGroupBy or type(self.obj._name) is not str or not grouper.ngroups:
+            return NotImplemented
+        self.as_index = True  # for the results alone
+        try:
+            found = aggregate(self, how, alt, numeric_only, min_count, **kwargs)
+        finally:
+            self.as_index = False
+        if found is not NotImplemented:
+            found = _with_keys(grouper, [found._values], index_of_names([found._name]))
+        return NotImplemented if found is None else found
     if kind is SeriesGroupBy:
         obj = self.obj
         values = obj._values
@@ -335,9 +404,28 @@ def aggregate_columns(self, func=None, *args, engine=None, engine_kwargs=None, *
         return result
     if type(func) is list:
         return result.reset_index()
+    whole = _with_keys(grouper, parts, names())
+    if whole is not None:
+        return whole
     result = self._insert_inaxis_grouper(result)
     result.index = pd.RangeIndex(len(result))
     return result
+
+
+def _with_keys(grouper, parts, names):
+    """The columns `parts` after those of the group keys, or None."""
+    keys, columns = grouper.names, list(grouper.get_group_levels())[::-1]
+    if type(names) is not pd.Index or not all(type(key) is str for key in keys) or not all(type(name) is str for name in names):
+        return None
+    if len({*keys, *names}) < len(keys) + len(names):
+        return None
+    if not all(type(x) is pd.Index and (is_numbers(x._values) or type(x._values) is pd.arrays.StringArray) for x in columns):
+        return None
+    whole = index_of_names([*keys, *names])
+    if whole.dtype != names.dtype:
+        return None
+    whole.name = names.name
+    return frame_of_columns([*(x._values for x in columns), *parts], default_index(len(columns[0])), whole)
 
 
 # Which methods of pandas take `axis`, as their signatures say.

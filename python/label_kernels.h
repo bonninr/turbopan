@@ -41,6 +41,31 @@ inline py::array combine_labels(const std::vector<Int64Array>& labels, const std
   return buffer_to_numpy(std::move(out), py::dtype::of<std::int64_t>(), {n});
 }
 
+// The arrays that combine_labels made `ids` of, or None if the ids may be too large.
+inline py::object split_labels(const Int64Array& ids, const std::vector<std::int64_t>& sizes) {
+  const std::int64_t n = ids.size();
+  double room = 1;
+  for (const std::int64_t size : sizes) {
+    if (size < 1) return py::none();
+    room *= static_cast<double>(size);
+  }
+  if (sizes.empty() || room >= 4503599627370496.0) return py::none();
+  detail_labels::require_row(ids, n, "split_labels");
+  std::vector<Buffer> made;
+  std::vector<std::int64_t*> out;
+  for (std::size_t k = 0; k < sizes.size(); ++k) {
+    made.push_back(output_buffer(n, 8));
+    out.push_back(static_cast<std::int64_t*>(made.back().data()));
+  }
+  {
+    py::gil_scoped_release nogil;
+    algo::split_labels(ids.data(), n, sizes, out);
+  }
+  py::list result;
+  for (Buffer& x : made) result.append(buffer_to_numpy(std::move(x), py::dtype::of<std::int64_t>(), {n}));
+  return result;
+}
+
 // (codes, first row of each run), or None unless the column never falls.
 inline py::object number_runs(const py::array& values) {
   const auto kind = key_kind(values, "number_runs");
@@ -118,6 +143,7 @@ inline py::object repeated_rows(const std::vector<py::array>& columns, const std
 
 inline void bind_label_kernels(py::module_& m) {
   m.def("combine_labels", &combine_labels, py::arg("labels"), py::arg("strides"), py::arg("lifts"), py::arg("pass_missing"));
+  m.def("split_labels", &split_labels, py::arg("ids"), py::arg("sizes"));
   m.def("number_runs", &number_runs, py::arg("values"));
   m.def("number_in_group", &number_in_group, py::arg("labels"), py::arg("ngroups"), py::arg("down") = false);
   m.def("ends_of_groups", &ends_of_groups, py::arg("labels"), py::arg("ngroups"), py::arg("most"), py::arg("last") = false);

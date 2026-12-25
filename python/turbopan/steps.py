@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import pandas as pd
-from pandas._libs.internals import BlockValuesRefs
+from pandas._libs.internals import BlockPlacement, BlockValuesRefs
 from pandas.core.dtypes import generic
 from pandas.core.flags import Flags
 from pandas.core.generic import NDFrame
+from pandas.core.internals.blocks import ExtensionBlock, NumpyBlock
+from pandas.core.internals.managers import BlockManager, SingleBlockManager
 
+from . import frames
 from ._core import kernels
 
 
@@ -24,6 +27,9 @@ def patch(to) -> None:
             kinds = _kinds(type(abc))
             if kinds:
                 to.set(type(abc), "__instancecheck__", kernels.kind_check(kinds))
+    kinds = [BlockManager, SingleBlockManager, NumpyBlock, ExtensionBlock, BlockPlacement]
+    kernels.column_types(kinds, frames.places, frames.item)
+    to.method("columns", pd.DataFrame, "__getitem__", kernels.step_column)
     to.method("steps", NDFrame, "__init__", kernels.step_init)
     to.method("steps", NDFrame, "__finalize__", kernels.step_finalize)
     to.classmethod("steps", NDFrame, "_from_mgr", kernels.step_from_mgr)

@@ -48,6 +48,15 @@ struct SmallStepNames {
   PyObject* refer = PyUnicode_InternFromString("add_index_reference");
   PyObject* word_name = PyUnicode_InternFromString("name");
   PyObject* word_refs = PyUnicode_InternFromString("refs");
+  PyObject* axes = PyUnicode_InternFromString("axes");
+  PyObject* blocks = PyUnicode_InternFromString("blocks");
+  PyObject* block_values = PyUnicode_InternFromString("values");
+  PyObject* block_refs = PyUnicode_InternFromString("refs");
+  PyObject* numbers[2] = {PyUnicode_InternFromString("_blknos"), PyUnicode_InternFromString("_blklocs")};
+  PyObject* made_numbers[2] = {PyUnicode_InternFromString("blknos"), PyUnicode_InternFromString("blklocs")};
+  PyObject* pick = PyUnicode_InternFromString("iget");
+  PyObject* view = PyUnicode_InternFromString("view");
+  PyObject* places = PyUnicode_InternFromString("_turbopan_places");
 };
 inline const SmallStepNames& small_names() {
   static const SmallStepNames* const names = new SmallStepNames;
@@ -135,6 +144,11 @@ class Held {
   explicit Held(PyObject* o = nullptr) : o_(o) {}
   Held(const Held&) = delete;
   Held& operator=(const Held&) = delete;
+  Held(Held&& other) noexcept : o_(std::exchange(other.o_, nullptr)) {}
+  Held& operator=(Held&& other) noexcept {
+    std::swap(o_, other.o_);
+    return *this;
+  }
   ~Held() { Py_XDECREF(o_); }
   explicit operator bool() const { return o_; }
   PyObject* get() const { return o_; }
@@ -281,12 +295,136 @@ extern "C" inline PyObject* step_own_view(PyObject*, PyObject* const* args, Py_s
   return view_of_index(args, count, words, false);
 }
 
+// ---------------------------------------------------------------------------
+// A column of a frame by its name
+// ---------------------------------------------------------------------------
+struct ColumnTypes {
+  PyTypeObject *manager = nullptr, *single = nullptr, *numpy_block = nullptr, *extension_block = nullptr;
+  PyObject *placement = nullptr, *places = nullptr, *other = nullptr;
+};
+inline ColumnTypes& column_types() {
+  static ColumnTypes types;
+  return types;
+}
+
+// The placement of a column of n rows. Nothing changes such an object.
+inline PyObject* placement_of(Py_ssize_t n) {
+  static struct {
+    Py_ssize_t rows = -1;
+    PyObject* made = nullptr;
+  } known[16];
+  auto& last = known[n & 15];
+  if (last.rows != n || !last.made) {
+    const Held stop(PyLong_FromSsize_t(n)), start(PyLong_FromLong(0));
+    const Held slice(stop && start ? PySlice_New(start.get(), stop.get(), nullptr) : nullptr);
+    PyObject* made = slice ? PyObject_CallOneArg(column_types().placement, slice.get()) : nullptr;
+    if (!made) return nullptr;
+    Py_XSETREF(last.made, made);
+    last.rows = n;
+  }
+  return Py_NewRef(last.made);
+}
+
+// manager.blknos[at] or manager.blklocs[at]; -1 with an error.
+inline Py_ssize_t block_number(PyObject* manager, int which, Py_ssize_t at) {
+  const auto& names = small_names();
+  Held numbers(PyObject_GetAttr(manager, names.numbers[which]));
+  if (numbers && numbers.get() == Py_None) {
+    const Held made(PyObject_GetAttr(manager, names.made_numbers[which]));
+    if (!made || !is_ndarray(made.get())) return -1;
+    const auto* a = py::detail::array_proxy(made.get());
+    return static_cast<Py_ssize_t>(*reinterpret_cast<const std::int64_t*>(a->data + at * a->strides[0]));
+  }
+  if (!numbers || !is_ndarray(numbers.get())) return -1;
+  const auto* a = py::detail::array_proxy(numbers.get());
+  return static_cast<Py_ssize_t>(*reinterpret_cast<const std::int64_t*>(a->data + at * a->strides[0]));
+}
+
+// DataFrame.__getitem__
+extern "C" inline PyObject* step_column(PyObject*, PyObject* const* args, Py_ssize_t count, PyObject* words) {
+  const auto& names = small_names();
+  const auto& types = small_types();
+  const auto& kinds = column_types();
+  if (count != 2 || words || Py_TYPE(args[0]) != types.frame) Py_RETURN_NOTIMPLEMENTED;
+  PyObject *self = args[0], *key = args[1];
+  if (!PyUnicode_CheckExact(key)) return PyObject_Vectorcall(kinds.other, args, 2, nullptr);
+  const Held manager(PyObject_GenericGetAttr(self, names.mgr)), attrs(PyObject_GenericGetAttr(self, names.attrs));
+  const Held flags(PyObject_GenericGetAttr(self, names.flags));
+  const Held unique(flags ? PyObject_GetAttr(flags.get(), names.unique) : nullptr);
+  if (!manager || !attrs || !unique) {
+    PyErr_Clear();
+    Py_RETURN_NOTIMPLEMENTED;
+  }
+  if (Py_TYPE(manager.get()) != kinds.manager || !PyDict_CheckExact(attrs.get()) || PyDict_GET_SIZE(attrs.get()) || unique.get() != Py_True)
+    Py_RETURN_NOTIMPLEMENTED;
+  const Held axes(PyObject_GetAttr(manager.get(), names.axes)), blocks(PyObject_GetAttr(manager.get(), names.blocks));
+  if (!axes || !blocks) return nullptr;
+  if (!PyList_CheckExact(axes.get()) || PyList_GET_SIZE(axes.get()) != 2 || !PyTuple_CheckExact(blocks.get())) Py_RETURN_NOTIMPLEMENTED;
+  const Held columns(Py_NewRef(PyList_GET_ITEM(axes.get(), 0))), index(Py_NewRef(PyList_GET_ITEM(axes.get(), 1)));
+  if (Py_TYPE(columns.get()) != types.index) Py_RETURN_NOTIMPLEMENTED;
+  const Held cache(PyObject_GenericGetAttr(columns.get(), names.cache));
+  if (!cache) return nullptr;
+  if (!PyDict_CheckExact(cache.get())) Py_RETURN_NOTIMPLEMENTED;
+  Held places(Py_XNewRef(PyDict_GetItemWithError(cache.get(), names.places)));
+  if (!places) {
+    if (PyErr_Occurred()) return nullptr;
+    Held made(PyObject_CallOneArg(kinds.places, columns.get()));
+    if (!made) return nullptr;
+    if (made.get() == Py_None) Py_RETURN_NOTIMPLEMENTED;
+    PyObject* old = places.release();
+    Py_XDECREF(old);
+    return step_column(nullptr, args, count, words);  // now in the cache
+  }
+  if (!PyDict_CheckExact(places.get())) Py_RETURN_NOTIMPLEMENTED;
+  PyObject* found = PyDict_GetItemWithError(places.get(), key);
+  if (!found) {
+    if (PyErr_Occurred()) return nullptr;
+    Py_RETURN_NOTIMPLEMENTED;
+  }
+  const Held kept(Py_NewRef(found));
+  const Py_ssize_t at = PyLong_AsSsize_t(PyTuple_GET_ITEM(found, 0));
+  const Py_ssize_t number = block_number(manager.get(), 0, at), row = number < 0 ? -1 : block_number(manager.get(), 1, at);
+  if (PyErr_Occurred()) return nullptr;
+  if (number < 0 || row < 0 || number >= PyTuple_GET_SIZE(blocks.get())) Py_RETURN_NOTIMPLEMENTED;
+  PyObject* block = PyTuple_GET_ITEM(blocks.get(), number);
+  const Held where(PyLong_FromSsize_t(row));
+  Held values;
+  if (Py_TYPE(block) == kinds.numpy_block) {
+    const Held all(PyObject_GetAttr(block, names.block_values));
+    if (!all) return nullptr;
+    values = Held(PyObject_GetItem(all.get(), where.get()));
+  } else if (Py_TYPE(block) == kinds.extension_block && row == 0) {
+    values = Held(PyObject_GetAttr(block, names.block_values));
+  } else {
+    PyObject* const call[] = {block, where.get()};
+    values = Held(PyObject_VectorcallMethod(names.pick, call, 2, nullptr));
+  }
+  if (!values) return nullptr;
+  const Py_ssize_t rows = PyObject_Size(index.get());
+  const Held place(rows < 0 ? nullptr : placement_of(rows)), refs(PyObject_GetAttr(block, names.block_refs)), one(PyLong_FromLong(1));
+  if (!place || !refs || !one) return nullptr;
+  PyObject* const parts[] = {values.get(), place.get(), one.get(), refs.get()};
+  const Held made(PyObject_Vectorcall(reinterpret_cast<PyObject*>(Py_TYPE(block)), parts, 4, nullptr));
+  if (!made) return nullptr;
+  PyObject* const own[] = {index.get()};
+  Held axis(Py_TYPE(index.get()) == types.index || Py_TYPE(index.get()) == types.range_index ? view_of_index(own, 1, nullptr, true)
+                                                                                             : PyObject_CallMethodNoArgs(index.get(), names.view));
+  if (!axis) return nullptr;
+  const Held single(bare(kinds.single)), list(PyList_New(1)), tuple(PyTuple_Pack(1, made.get()));
+  if (!single || !list || !tuple) return nullptr;
+  PyList_SET_ITEM(list.get(), 0, axis.release());
+  if (!put(single.get(), names.axes, list.get()) || !put(single.get(), names.blocks, tuple.get())) return nullptr;
+  Held series(ndframe_of(types.series, single.get(), false));
+  if (!series || !put(series.get(), names.name, PyTuple_GET_ITEM(found, 1))) return nullptr;
+  return series.release();
+}
+
 inline void bind_small_steps(py::module_& m) {
   using Step = PyObject* (*)(PyObject*, PyObject* const*, Py_ssize_t, PyObject*);
   static PyMethodDef steps[] = {
 #define TURBOPAN_STEP(name) {#name, reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(static_cast<Step>(name))), METH_FASTCALL | METH_KEYWORDS, nullptr}
       TURBOPAN_STEP(step_init),  TURBOPAN_STEP(step_from_mgr), TURBOPAN_STEP(step_series), TURBOPAN_STEP(step_frame), TURBOPAN_STEP(step_finalize),
-      TURBOPAN_STEP(step_index), TURBOPAN_STEP(step_range),    TURBOPAN_STEP(step_view),   TURBOPAN_STEP(step_own_view),
+      TURBOPAN_STEP(step_column), TURBOPAN_STEP(step_index), TURBOPAN_STEP(step_range),    TURBOPAN_STEP(step_view),   TURBOPAN_STEP(step_own_view),
 #undef TURBOPAN_STEP
   };
   for (PyMethodDef& step : steps) {
@@ -295,6 +433,12 @@ inline void bind_small_steps(py::module_& m) {
     m.attr(step.ml_name) = py::reinterpret_steal<py::object>(made);
   }
   m.def("kind_check", &make_kind_check, py::arg("kinds"));
+  // BlockManager, SingleBlockManager, NumpyBlock, ExtensionBlock, BlockPlacement; {name: (place, name)} of an index; other keys
+  m.def("column_types", [](const std::vector<py::type>& types, const py::object& places, const py::object& other) {
+    if (types.size() != 5) throw py::value_error("column_types: expected 5 types");
+    const auto keep = [&](std::size_t i) { return reinterpret_cast<PyTypeObject*>(Py_NewRef(types[i].ptr())); };
+    column_types() = {keep(0), keep(1), keep(2), keep(3), Py_NewRef(types[4].ptr()), Py_NewRef(places.ptr()), Py_NewRef(other.ptr())};
+  });
   // Series, DataFrame, Flags, BlockValuesRefs, Index, RangeIndex
   m.def("small_step_types", [](const std::vector<py::type>& types) {
     if (types.size() != 6) throw py::value_error("small_step_types: expected 6 types");

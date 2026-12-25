@@ -16,13 +16,14 @@ from pandas.core.computation import expressions
 from pandas.core.internals.managers import BlockManager
 
 from ._core import kernels
-from .arrays import MIN_ELEMENTS
+from .arrays import MIN_ELEMENTS, NAT
 from .build import frame_like, series_of
 from .groups import is_numbers, plain
 
 _ARITHMETIC = frozenset({
     operator.add, operator.sub, operator.mul, operator.truediv, roperator.radd, roperator.rsub, roperator.rmul, roperator.rtruediv,
 })  # fmt: skip
+_COMPARISONS = frozenset({operator.eq, operator.ne, operator.lt, operator.le, operator.gt, operator.ge})
 _LOGIC = frozenset({operator.and_, operator.or_, operator.xor})
 _NAMES = frozenset({str, int, type(None)})
 _WRAPPED = (pd.arrays.StringArray, pd.arrays.DatetimeArray)
@@ -69,10 +70,51 @@ def series_arithmetic(self, other, op):
     return series_of(result, self.index, name)
 
 
+def _compare_times(left, other, op):
+    """Times without a zone compared with others or with one, or None."""
+    a = left._ndarray
+    if a.ndim != 1 or not a.size or not isinstance(left.dtype, np.dtype) or not a.dtype.isnative or op not in _COMPARISONS:
+        return None
+    if type(other) is pd.Series:
+        right = other._values
+        if type(right) is not pd.arrays.DatetimeArray or right.dtype != left.dtype:
+            return None
+        right = right._ndarray.view(np.int64)
+    else:
+        if type(other) is str:
+            try:
+                other = left._scalar_from_string(other)
+            except ValueError:
+                return None
+        if type(other) is not pd.Timestamp or other.tz is not None:
+            return None
+        if other.unit != left.unit:
+            try:
+                other = other.as_unit(left.unit, round_ok=False)
+            except (ValueError, OverflowError):
+                return None
+        right = other._value
+    times = a.view(np.int64)
+    result = expressions.evaluate(op, times, right)
+    for x in (times, right) if type(right) is np.ndarray else (times,):
+        least = kernels.int_reduce(np.ascontiguousarray(x), 1) if x.size >= MIN_ELEMENTS else x.min()
+        if least == NAT:
+            result[x == NAT] = op is operator.ne
+    return result
+
+
 def series_compare(self, other, op):
     left, name = self._values, self._name
     if type(self) is not pd.Series or not plain(self):
         return NotImplemented
+    if type(left) is pd.arrays.DatetimeArray:
+        fits = True
+        if type(other) is pd.Series:
+            fits, name = _other_column(self, other)
+        result = _compare_times(left, other, op) if fits else None
+        if result is not None:
+            return series_of(result, self.index, name)
+        name = self._name
     if type(left) in _WRAPPED:
         if type(other) is not str and type(other) is not pd.Timestamp:
             return NotImplemented

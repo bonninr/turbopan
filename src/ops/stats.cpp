@@ -396,6 +396,25 @@ void isin(const i64* values, i64 n, const i64* set, i64 m, std::uint8_t* out) {
     case 8: return isin_few<8>(values, n, set, out);
     default: break;
   }
+  const auto [least, most] = ends_of(set, m);
+  const u64 span = static_cast<u64>(most) - static_cast<u64>(least);
+  if (span < static_cast<u64>(32 * (n + m))) {  // a bit for each number between the ends
+    std::vector<std::atomic<u64>> there(static_cast<size_t>(span / 64 + 1));
+    parallel_for(m, 1 << 14, [&](i64 lo, i64 hi) {
+      for (i64 i = lo; i < hi; ++i) {
+        const u64 at = static_cast<u64>(set[i]) - static_cast<u64>(least), bit = u64{1} << (at & 63);
+        auto& word = there[at >> 6];
+        if (!(word.load(std::memory_order_relaxed) & bit)) word.fetch_or(bit, std::memory_order_relaxed);
+      }
+    });
+    run_chunks(chunk_count(n, 1 << 14), n, [&](int, i64 lo, i64 hi) {
+      for (i64 i = lo; i < hi; ++i) {
+        const u64 at = static_cast<u64>(values[i]) - static_cast<u64>(least);
+        out[i] = at <= span && (there[at >> 6].load(std::memory_order_relaxed) >> (at & 63) & 1);
+      }
+    });
+    return;
+  }
   Buffer keys = make<u64>(m);
   KeySet wanted;
   wanted.reset(as<u64>(keys), m);

@@ -67,6 +67,27 @@ void combine_labels(const std::vector<LabelColumn>& columns, i64 n, bool pass_mi
   });
 }
 
+void split_labels(const i64* ids, i64 n, const std::vector<i64>& sizes, const std::vector<i64*>& out) {
+  const int chunks = chunk_count(n);
+  parallel_run(chunks, [&](int t) {
+    i64 rest[kStep];
+    for (i64 lo = row_edge(n, t, chunks), end = row_edge(n, t + 1, chunks); lo < end; lo += kStep) {
+      const i64 m = std::min(kStep, end - lo);
+      std::copy(ids + lo, ids + lo + m, rest);
+      for (std::size_t k = sizes.size(); k-- > 0;) {
+        const i64 size = sizes[k];
+        const double by = static_cast<double>(size);
+        i64* to = out[k] + lo;
+        for (i64 j = 0; j < m; ++j) {  // the quotient of numbers below 2^52 is exact when cut off
+          const i64 id = rest[j], up = static_cast<i64>(static_cast<double>(id) / by);
+          to[j] = id < 0 ? -1 : id - up * size;
+          rest[j] = id < 0 ? id : up;
+        }
+      }
+    }
+  });
+}
+
 namespace {
 
 template <class T>

@@ -154,12 +154,26 @@ def median(values, *, axis=None, skipna=True, mask=None):
     return NotImplemented if (np.abs(result) >= 1e300).any() else result
 
 
+def _fill_text(values, value):
+    if type(value) is not str or values.dtype.na_value is not np.nan or not len(values):
+        return NotImplemented
+    gone = kernels.str_isna(np.ascontiguousarray(values._ndarray))
+    if gone is None or not gone.any():
+        return NotImplemented  # pandas shares the memory then
+    result = values._ndarray.copy()
+    result[gone] = value
+    return values._from_backing_data(result)
+
+
 def fillna(self, value, limit, inplace):
     """BaseBlockManager.fillna of a column of float64 with one number."""
     if type(self) is not SingleBlockManager or inplace is not False or limit is not None:
         return NotImplemented
     block = self.blocks[0]
     values = block.values
+    if type(values) is pd.arrays.StringArray:
+        found = _fill_text(values, value)
+        return found if found is NotImplemented else type(self)(new_block(found, placement=block.mgr_locs, ndim=1), self.axes[0])
     if not is_numbers(values) or values.dtype.char != "d" or len(values) >= MIN_ELEMENTS or type(value) not in (float, np.float64, int):
         return NotImplemented
     if type(value) is int and not -(1 << 53) <= value <= 1 << 53:

@@ -51,6 +51,13 @@ def compress_group_index(group_index, sort=True):
     return kernels.factorize(ids, bool(sort), True)
 
 
+def split_index(comp_labels, shape):
+    """sorting._decons_group_index: the labels that group_index put together."""
+    ids = _labels(comp_labels)
+    found = None if ids is None else kernels.split_labels(ids, [int(size) for size in shape])
+    return NotImplemented if found is None else found
+
+
 def group_sorter(group_index, ngroups):
     ids = _labels(group_index)
     return NotImplemented if ids is None else kernels.argsort(ids, True, True)

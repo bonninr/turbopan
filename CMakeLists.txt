@@ -27,20 +27,21 @@ add_library(turbopan STATIC
   src/core/buffer.cpp src/core/parallel.cpp
   src/io/csv_scan.cpp
   src/ops/aggregate.cpp src/ops/algo.cpp src/ops/factorize.cpp src/ops/join.cpp src/ops/labels.cpp src/ops/packed.cpp
+  src/ops/calendar.cpp src/ops/product.cpp src/ops/runs.cpp src/ops/windows.cpp
   src/ops/rank.cpp src/ops/rows.cpp src/ops/scan.cpp src/ops/sort.cpp src/ops/stats.cpp src/ops/strings.cpp src/ops/take.cpp src/ops/text.cpp
   src/simd/basic.cpp src/simd/pick.cpp)
 target_include_directories(turbopan PUBLIC include PRIVATE src)
 target_link_libraries(turbopan PUBLIC Threads::Threads)
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND NOT CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
-  target_sources(turbopan PRIVATE src/simd/sse4.cpp src/simd/avx2.cpp src/simd/avx512.cpp)
+  target_sources(turbopan PRIVATE src/simd/sse4.cpp src/simd/avx2.cpp src/simd/avx512.cpp src/simd/product_sse4.cpp src/simd/product_avx2.cpp)
   target_compile_definitions(turbopan PRIVATE TURBOPAN_X86)
   if(MSVC)
-    set_source_files_properties(src/simd/avx2.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX2)
+    set_source_files_properties(src/simd/avx2.cpp src/simd/product_avx2.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX2)
     set_source_files_properties(src/simd/avx512.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX512)
   else()
-    set_source_files_properties(src/simd/sse4.cpp PROPERTIES COMPILE_OPTIONS "-msse4.2;-mpopcnt")
-    set_source_files_properties(src/simd/avx2.cpp PROPERTIES COMPILE_OPTIONS -mavx2)
+    set_source_files_properties(src/simd/sse4.cpp src/simd/product_sse4.cpp PROPERTIES COMPILE_OPTIONS "-msse4.2;-mpopcnt")
+    set_source_files_properties(src/simd/avx2.cpp src/simd/product_avx2.cpp PROPERTIES COMPILE_OPTIONS -mavx2)
     set_source_files_properties(src/simd/avx512.cpp PROPERTIES COMPILE_OPTIONS
       "-mavx512f;-mavx512dq;-mavx512bw;-mavx512vl;-mpopcnt")
   endif()

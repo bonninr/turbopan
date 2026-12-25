@@ -12,7 +12,7 @@ from _strptime import LocaleTime
 import numpy as np
 import pandas as pd
 from pandas._libs import lib
-from pandas._libs.tslibs import offsets
+from pandas._libs.tslibs import fields, offsets
 from pandas._libs.tslibs.dtypes import Resolution
 from pandas._libs.tslibs.parsing import guess_datetime_format
 from pandas._libs.tslibs.strptime import format_is_iso
@@ -27,6 +27,8 @@ LEAST = 32
 
 _LEFT = NAT + 1
 _TICKS = {"s": 1, "ms": 1000, "us": 10**6, "ns": 10**9}
+_TICKS_OF_CODE = {7: 1, 8: 1000, 9: 10**6, 10: 10**9}  # by numpy's number of the unit
+_names_of_pandas = fields.get_date_name_field
 
 
 # Months in a step, and whether its dates are the last days of months.
@@ -253,3 +255,72 @@ def format_dates(self, *, na_rep="NaT", date_format=None, **kwargs):
         return NotImplemented
     found = kernels.date_texts(np.ascontiguousarray(self.asi8), _TICKS[self.unit], parts, na_rep)
     return NotImplemented if found is None else found
+
+
+# ---------------------------------------------------------------------------
+# Periods, differences, date objects, names of days
+# ---------------------------------------------------------------------------
+_PERIOD_FIELDS = {"year": 0, "month": 1, "day": 2, "weekday": 6, "day_of_week": 6, "quarter": 8}
+
+
+def period_field(field, arr, freq):
+    """For periods of a month or a day."""
+    code = _PERIOD_FIELDS.get(field)
+    if code is None or freq not in (3000, 6000) or type(arr) is not np.ndarray or arr.dtype != np.int64 or arr.ndim != 1:
+        return NotImplemented
+    found = kernels.period_field(np.ascontiguousarray(arr), code, freq == 3000)
+    return NotImplemented if found is None else found
+
+
+def timedelta_days(values, reso=10):
+    ticks = _TICKS_OF_CODE.get(int(reso))
+    if ticks is None or type(values) is not np.ndarray or values.dtype != np.int64 or values.ndim != 1:
+        return NotImplemented
+    return kernels.whole_units(np.ascontiguousarray(values), 86400 * ticks)
+
+
+def difference(self, other):
+    """Datetimes less datetimes of the same dtype."""
+    if type(self) is not pd.arrays.DatetimeArray:
+        return NotImplemented
+    a = self._ndarray
+    if type(other) is pd.Timestamp:
+        if other.unit != self.unit or other.tz is not None or self.tz is not None:
+            return NotImplemented
+        b = np.array([other._value]).view(a.dtype)
+    elif type(other) is not pd.arrays.DatetimeArray or self.dtype != other.dtype or other._ndarray.shape != a.shape:
+        return NotImplemented
+    else:
+        b = other._ndarray
+    if a.ndim != 1 or a.dtype != b.dtype or not a.dtype.isnative or len(a) < 2:
+        return NotImplemented
+    found = kernels.date_differences(np.ascontiguousarray(a).view(np.int64), np.ascontiguousarray(b).view(np.int64))
+    if found is None:
+        return NotImplemented
+    found = found.view(f"m8[{self.unit}]")
+    return pd.arrays.TimedeltaArray._simple_new(found, dtype=found.dtype)
+
+
+def date_objects(self):
+    values, ticks = self._local_timestamps(), _TICKS_OF_CODE.get(int(self._creso))
+    if ticks is None or values.ndim != 1:
+        return NotImplemented
+    found = kernels.date_objects(np.ascontiguousarray(values), 86400 * ticks, pd.NaT)
+    return NotImplemented if found is None else found
+
+
+_NAMED = {"day_name": (6, 7), "month_name": (1, 13)}
+
+
+def names_of_dates(dtindex, field, locale=None, reso=10):
+    code, ticks = _NAMED.get(field), _TICKS_OF_CODE.get(int(reso))
+    if code is None or ticks is None or type(dtindex) is not np.ndarray or dtindex.dtype != np.int64 or dtindex.ndim != 1:
+        return NotImplemented
+    code, count = code
+    numbers = kernels.date_field(np.ascontiguousarray(dtindex), code, ticks).astype(np.int64)
+    # the names of a date of each kind, and of none
+    some = np.array([4 + k for k in range(7)] if count == 7 else [0, *(31 * k for k in range(12))]) * 86400 * ticks
+    names = _names_of_pandas(np.append(some, NAT), field, locale, reso)
+    numbers[numbers < 0] = count
+    status, found = kernels.take_objects(np.ascontiguousarray(names), numbers)
+    return NotImplemented if status == 2 else found

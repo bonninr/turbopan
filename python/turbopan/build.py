@@ -61,7 +61,7 @@ def frame_of_arrays(arrays, index, columns):
     """A DataFrame with every column in a block of its own, as pandas makes it
     of a dict of columns that it does not copy."""
     blocks = [
-        new_block_2d(x[np.newaxis] if type(x) is np.ndarray else x, placement=BlockPlacement(slice(k, k + 1)))
+        new_block_2d(ensure_block_shape(x, ndim=2), placement=BlockPlacement(slice(k, k + 1)))
         for k, x in enumerate(arrays)
     ]
     axes = [columns, index]

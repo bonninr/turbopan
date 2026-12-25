@@ -44,7 +44,7 @@ from pandas.core.window.expanding import Expanding
 from pandas.core.window.rolling import Rolling
 
 from ._core import kernels
-from . import arith, build, dates, direct, fast_frames, fast_numbers, groups, labels, memory, packs, steps, text, totals
+from . import applied, arith, build, dates, direct, fast_frames, fast_numbers, frames, groups, labels, memory, packs, steps, tables, text, totals
 from .arrays import ANY, MIN_ELEMENTS, NAT
 from .arrays import box_like as _box_like
 from .arrays import factorize_objects as _factorize_objects
@@ -223,6 +223,7 @@ def _patch(to) -> None:
     from pandas.core.apply import Apply
     from pandas.core.array_algos import quantile, take, transforms
     from pandas.core.arrays.datetimelike import DatetimeLikeArrayMixin, TimelikeOps
+    from pandas.core.arrays import period, timedeltas
     from pandas.core.arrays.string_ import BaseStringArray
     from pandas.core.computation import expressions
     from pandas.core.dtypes import astype, missing
@@ -234,7 +235,7 @@ def _patch(to) -> None:
     from pandas.core.indexes import accessors
     from pandas.core.internals import blocks, managers
     from pandas.core import resample
-    from pandas.core.reshape import encoding, merge, pivot, tile
+    from pandas.core.reshape import concat, encoding, melt, merge, pivot, tile
     from pandas.core.strings.accessor import StringMethods
     from pandas.core.strings.object_array import ObjectStringArrayMixin
     from pandas.core.tools import datetimes
@@ -301,13 +302,15 @@ def _patch(to) -> None:
     to.function("var", nanops, "nanvar", _nanvar, first)
     to.function("std", nanops, "nanstd", _nanstd, first)
     to.function("corr", algos, "nancorr", _nancorr)
-    to.function("date_field", fields, "get_date_field", _date_field, first)
+    to.function("date_field", fields, "get_date_field", _date_field, first, dates.LEAST)
     to.method("date_column", accessors.Properties, "_delegate_property_get", _date_column, first)
     to.function("to_period", vectorized, "dt64arr_to_periodarr", _to_period, first)
     to.function("range_indexer", lib, "is_range_indexer", _is_range_indexer, first)
     for how in ("sum", "mean", "var", "min", "max"):
         to.function(f"rolling_{how}", aggregations, f"roll_{how}", _roll(how), first)
     to.method("rolling", rolling.BaseWindow, "_apply", _rolling_apply)
+    for how in ("corr", "cov"):
+        to.function(f"rolling_{how}", aggregations, f"roll_{how}", _window_parts(f"rolling_{how}"), first)
     to.function("date_steps", pd.core.arrays.datetimes, "_generate_range", dates.generate_range)
     to.method("time_bins", resample.TimeGrouper, "_get_time_bins", dates.time_bins)
     to.method("window_bounds", FixedWindowIndexer, "get_window_bounds", _window_bounds, "num_values")
@@ -328,11 +331,12 @@ def _patch(to) -> None:
         to.method(f"str_{attr}", StringMethods, attr, native, first, text.LEAST)
     to.method("str_startswith", ObjectStringArrayMixin, "_str_startswith", _str_affix(1), first, text.LEAST)
     to.method("str_endswith", ObjectStringArrayMixin, "_str_endswith", _str_affix(2), first, text.LEAST)
-    to.method("ufunc", NDFrame, "__array_ufunc__", _array_ufunc, first)
+    to.method("ufunc", NDFrame, "__array_ufunc__", _array_ufunc)
     to.method("groupby", ops.WrappedCythonOp, "_call_cython_op", _group_op, (1,))
     to.cached("dropped_na", ops.BaseGrouper, "has_dropped_na", _has_dropped_na, first)
     to.function("group_index", sorting, "get_group_index", labels.group_index, first)
     to.function("group_index", sorting, "compress_group_index", labels.compress_group_index, first)
+    to.function("split_index", sorting, "_decons_group_index", labels.split_index, first)
     to.function("group_sorter", sorting, "get_group_index_sorter", labels.group_sorter, first)
     to.method("cumcount", GroupBy, "_cumcount_array", labels.cumcount, first, ANY)
     to.method("group_ends", GroupByIndexingMixin, "_make_mask_from_positional_indexer", labels.group_ends, first, ANY)
@@ -350,6 +354,9 @@ def _patch(to) -> None:
     to.cached("group_ids", ops.BaseGrouper, "result_index_and_ids", groups.index_and_ids)
     to.cached("group_ids", ops.BinGrouper, "result_index_and_ids", groups.bin_index_and_ids)
     to.method("group_values", GroupBy, "_cython_agg_general", groups.aggregate)
+    to.cached("group_runs", ops.BaseGrouper, "is_monotonic", groups.is_monotonic)
+    to.method("group_shift", GroupBy, "shift", groups.shift)
+    to.method("group_cumsum", generic.SeriesGroupBy, "_cython_transform", groups.cython_transform)
     to.method("named_method", Apply, "apply_str", groups.apply_str)
     to.method("group_counts", GroupBy, "size", groups.size)
     to.method("group_counts", GroupBy, "count", groups.count)
@@ -380,6 +387,27 @@ def _patch(to) -> None:
     to.function("crosstab", pivot, "crosstab", direct.crosstab)
     to.function("cut", tile, "_bins_to_cuts", direct.bins_to_cuts)
     to.function("get_dummies", encoding, "get_dummies", direct.get_dummies)
+    to.method("transform_each", generic.SeriesGroupBy, "_transform_general", applied.transform_general)
+    to.method("mode", pd.Series, "mode", direct.mode)
+    to.function("melt", melt, "melt", tables.melt)
+    to.method("dot", pd.DataFrame, "dot", tables.dot)
+    to.function("period_field", period, "get_period_field_arr", dates.period_field, (1,), dates.LEAST)
+    to.function("timedelta_days", timedeltas, "get_timedelta_days", dates.timedelta_days, first, dates.LEAST)
+    to.method("date_difference", DatetimeLikeArrayMixin, "_sub_datetimelike", dates.difference, first, dates.LEAST)
+    to.property("date_objects", pd.arrays.DatetimeArray, "date", dates.date_objects, first, dates.LEAST)
+    to.function("date_names", fields, "get_date_name_field", dates.names_of_dates, first, dates.LEAST)
+    to.function("rolling_median", aggregations, "roll_median_c", _roll_median, first, dates.LEAST)
+    for attr in ("sort_values", "set_index", "rename", "nlargest", "nsmallest", "query"):
+        to.method(f"frame_{attr}", pd.DataFrame, attr, getattr(frames, attr))
+    to.method("frame_drop", pd.DataFrame, "drop", frames.drop)
+    to.method("frame_head", NDFrame, "head", frames.head)
+    to.method("loc_column", indexing._LocationIndexer, "__getitem__", frames.loc_column)
+    to.function("frame_concat", concat, "concat", frames.concat)
+    to.function("frame_merge", merge, "merge", frames.merge)
+    to.method("series_nlargest", pd.Series, "nlargest", frames.series_nlargest)
+    to.method("series_nlargest", pd.Series, "nsmallest", frames.series_nsmallest)
+    to.method("series_quantile", pd.Series, "quantile", frames.quantile)
+    to.method("series_unstack", pd.Series, "unstack", frames.unstack)
     to.function("value_counts_direct", algorithms, "value_counts_internal", direct.value_counts)
 
 
@@ -677,7 +705,7 @@ def _factorize_array(values, use_na_sentinel=True, size_hint=None, na_value=None
         if mask is not None or not (na_value is None or na_value is pd.NA or _is_nan(na_value)):
             return NotImplemented
         found = _factorize_objects(objects, False, use_na_sentinel)
-        return NotImplemented if found is None else found
+        return _factorize_distinct(objects, use_na_sentinel, na_value) if found is None else found
     if mask is not None or not _hashable(values, "fiMm"):
         return NotImplemented
     kind = values.dtype.kind
@@ -689,6 +717,17 @@ def _factorize_array(values, use_na_sentinel=True, size_hint=None, na_value=None
     if kind in "fi" and na_value is not None:
         return NotImplemented
     return _note_codes(values, kernels.factorize(np.ascontiguousarray(values), False))
+
+
+def _factorize_distinct(objects, use_na_sentinel, na_value):
+    """For objects of any kind that come up many times: pandas looks at each
+    object once."""
+    found = kernels.distinct_objects(objects, len(objects) // 16)
+    if found is None:
+        return NotImplemented
+    numbers, rows = found
+    codes, uniques = _original["factorize_array"](objects[rows], use_na_sentinel=use_na_sentinel, na_value=na_value)
+    return codes[numbers], uniques
 
 
 def _unique_with_mask(values, mask=None):
@@ -845,6 +884,13 @@ def _isin(comps, values):
         if type(values) is list:
             if not all(type(v) is str for v in values):
                 return NotImplemented
+            if len(values) <= 4:  # compared with each
+                member = [kernels.str_match(np.ascontiguousarray(comps), 0, v, False) for v in values]
+                if any(x is None for x in member):
+                    return NotImplemented
+                for x in member[1:]:
+                    member[0] |= x
+                return member[0]
             values = np.array(values, dtype=object)
         if values.dtype != object or values.ndim != 1:
             return NotImplemented
@@ -1203,7 +1249,8 @@ def _frame_rows_with_mask(self, key):
         return NotImplemented
     if key.all():
         return NotImplemented
-    return _rows_kept(self, key)
+    found = frames.rows_kept(self, key)
+    return _rows_kept(self, key) if found is None else found
 
 
 def _rows_kept(self, key):
@@ -1814,7 +1861,9 @@ def _array_ufunc(self, ufunc, method, *inputs, **kwargs):
     if not _is_plain(values) or values.dtype != np.float64 or values.ndim != 1 or not values.flags.c_contiguous:
         return NotImplemented
     if values.size < max(MIN_ELEMENTS, 2 * _UFUNC_PART):
-        return NotImplemented
+        if not groups.plain(self):
+            return NotImplemented
+        return build.series_of(ufunc(values), self.index, self._name)
     result = kernels.sqrt_plain(values) if ufunc is np.sqrt else None  # None: a value numpy warns about
     if result is None:
         result = _parallel_ufunc(ufunc, values, dtype)
@@ -2081,6 +2130,40 @@ def _roll(how):
     return native
 
 
+def _window_parts(name):
+    """roll_corr and the like, which go over their windows once and without the
+    GIL: parts of the windows on several threads. Each starts anew, so its sums
+    have gathered fewer errors than those of one long run."""
+
+    def native(x, y, start, end, minp, *rest):
+        windows = len(start)
+        parts = min(kernels.thread_count(), windows >> 13)
+        if parts < 2 or start.dtype != np.int64 or end.dtype != np.int64 or rest and type(rest[0]) is not int:
+            return NotImplemented
+        edges = [windows * k // parts for k in range(parts + 1)]
+
+        def part(k):
+            a, b = start[edges[k] : edges[k + 1]], end[edges[k] : edges[k + 1]]
+            first, last = int(a.min()), int(b.max())
+            if last - first > 4 * len(a) + 4096:
+                return None  # windows so long that the parts would overlap a lot
+            return _original[name](x[first:last], y[first:last], a - first, b - first, minp, *rest)
+
+        found = list(_ufunc_pool().map(part, range(parts)))
+        return NotImplemented if any(f is None for f in found) else np.concatenate(found)
+
+    return native
+
+
+def _roll_median(values, start, end, minp):
+    if any(type(x) is not np.ndarray or x.ndim != 1 for x in (values, start, end)) or type(minp) is not int:
+        return NotImplemented
+    if values.dtype != np.float64 or start.dtype != np.int64 or end.dtype != np.int64 or len(start) != len(end):
+        return NotImplemented
+    found = kernels.roll_median(np.ascontiguousarray(values), np.ascontiguousarray(start), np.ascontiguousarray(end), minp)
+    return NotImplemented if found is None else found
+
+
 def _rolling_apply(self, func, name, numeric_only=False, numba_args=(), **kwargs):
     """rolling(int), expanding and ewm aggregations straight from the values:
     no bound arrays, no infinity scan, no result copy."""
@@ -2178,7 +2261,7 @@ _TICKS = {7: 1, 8: 10**3, 9: 10**6, 10: 10**9}  # numpy unit code -> ticks per s
 
 def _date_field(dtindex, field, reso=10):
     code, ticks = _DATE_FIELDS.get(field), _TICKS.get(int(reso))
-    if code is None or ticks is None or len(dtindex) < MIN_ELEMENTS or dtindex.dtype != np.int64:
+    if code is None or ticks is None or dtindex.dtype != np.int64 or dtindex.ndim != 1:
         return NotImplemented
     return kernels.date_field(np.ascontiguousarray(dtindex), code, ticks)
 

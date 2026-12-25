@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "simd/product.h"
 #include "turbopan/simd.h"
 
 #if defined(TURBOPAN_X86) && defined(_MSC_VER) && !defined(__clang__)
@@ -90,6 +91,20 @@ const Loops& loops() {
     return found ? *found : best();
   }();
   return chosen;
+}
+
+const Products* products() {
+#if defined(TURBOPAN_X86)
+  static const Products* const chosen = []() -> const Products* {
+    static Products found;
+    if (&loops() == &kAvx2 || &loops() == &kAvx512) return &(found = avx2_product::products());
+    if (&loops() == &kSse4) return &(found = sse4_product::products());
+    return nullptr;
+  }();
+  return chosen;
+#else
+  return nullptr;
+#endif
 }
 
 }  // namespace turbopan::simd

@@ -241,6 +241,41 @@ enum class PeriodUnit { Year, Quarter, Month, Week, Day, Hour, Minute, Second, M
 bool period_number(PeriodUnit unit, const std::int64_t* values, std::int64_t n, std::int64_t ticks_per_second,
                    std::int64_t* out);
 
+// The date a period of a month or a day lies in, for periods counted from 1970;
+// -1 for INT64_MIN (NaT). False for periods beyond the years of datetimes, and
+// for days of months.
+bool period_field(DateField field, bool months, const std::int64_t* periods, std::int64_t n, std::int64_t* out);
+
+// out[i] = a[i] - b[i * step] for timestamps; NaT in either gives NaT. False if one overflows.
+bool date_differences(const std::int64_t* a, const std::int64_t* b, std::int64_t step, std::int64_t n, std::int64_t* out);
+// How many whole units, rounded down, lie in each value; 0 for NaT.
+void whole_units(const std::int64_t* values, std::int64_t n, std::int64_t unit, std::int64_t* out);
+
+// The medians of windows [start, end) that move on, NaN with less than `least`
+// numbers. False for windows that do not, or are too long for this way.
+bool roll_median(const double* values, std::int64_t n, const std::int64_t* start, const std::int64_t* end, std::int64_t windows,
+                 std::int64_t least, double* out);
+
+// Numbers of groups that never fall (runs.cpp). Each returns false, with `out`
+// half written, if they do or where the general way has to decide.
+bool never_falls(const std::int64_t* ids, std::int64_t n);
+enum class Runs { sum, mean, least, most };
+// `values`: cols rows of n float64 or int64; out: cols rows of `groups` of the
+// same type, float64 for means. False for a NaN and, but for sums, empty groups.
+bool group_runs(Runs how, const std::int64_t* ids, const void* values, bool is_float, std::int64_t cols, std::int64_t n,
+                std::int64_t groups, void* out);
+// out[i] = values[i - by] of the same group, else `missing`; to_float: of int64 as float64.
+bool shift_runs(const std::int64_t* ids, std::int64_t n, std::int64_t by, const std::uint64_t* values, bool to_float,
+                std::uint64_t missing, std::uint64_t* out);
+bool cumsum_runs(const std::int64_t* ids, std::int64_t n, std::int64_t groups, const void* values, bool is_float, void* out);
+
+struct Matrix {
+  const std::int64_t* items;
+  std::int64_t row, column;  // steps, in items
+};
+// out (m x n) = a (m x k) @ b (k x n), modulo 2^64. False without kernels for this processor.
+bool product(const Matrix& a, const Matrix& b, std::int64_t m, std::int64_t k, std::int64_t n, std::int64_t* out);
+
 // out = a <op> b for Float64 or Int64; either side may be a broadcast scalar.
 // Comparison output is one byte per element. `out` is 64-byte aligned. Returns false when the active
 // backend has no kernel for the combination. `op` is a simd::Op.

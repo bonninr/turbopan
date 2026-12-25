@@ -5,6 +5,7 @@
 
 #include "array_kernels.h"
 #include "block_memory.h"
+#include "calendar_kernels.h"
 #include "csv_kernels.h"
 #include "gate.h"
 #include "label_kernels.h"
@@ -36,4 +37,5 @@ PYBIND11_MODULE(_core, m) {
   turbopan_py::bind_csv_kernels(kernels);
   turbopan_py::bind_string_column_kernels(kernels);
   turbopan_py::bind_memory_kernels(kernels);
+  turbopan_py::bind_calendar_kernels(kernels);
 }
