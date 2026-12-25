@@ -726,4 +726,6 @@ def sixty_files(folder):
 
 
 if __name__ == "__main__":
+    import more_programs  # noqa: F401
+
     main("turbopan")
