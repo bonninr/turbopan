@@ -21,6 +21,8 @@ pip install --find-links https://github.com/bonninr/turbopan/releases/expanded_a
 
 Wheels for Python 3.11 to 3.15 on Linux (x86-64, ARM64), Windows (x86-64, ARM64) and macOS (Intel, Apple silicon). Needs pandas 3.1. From source, with a C++20 compiler: `pip install git+https://github.com/bonninr/turbopan`.
 
+With pyarrow installed, pandas stores text columns through it, and the work on those runs in pandas. `pandas.set_option("mode.string_storage", "python")`, before any data is loaded, gives turbopan the text as well. The figures below are from an environment without pyarrow.
+
 ## Use
 
 ```python
@@ -177,7 +179,7 @@ Small tables take shorter ways through the steps of pandas; the objects, names, 
 - Packed copies take up to 5 more bytes per value of the columns that are read again, and up to 8 per key of the columns that a merge reads from its right side; `TURBOPAN_PACKS=0` turns them off, `TURBOPAN_BITS=0` keeps whole bytes.
 - Columns are made at once while a program holds an array on the memory of the frame.
 - A table that waits for its columns keeps the tables it comes from in memory until they are made.
-- Text columns stored by pyarrow, which pandas uses when pyarrow is installed, run in pandas.
+- Text columns stored by pyarrow, which pandas uses when pyarrow is installed, run in pandas; see Install for the option that changes this.
 - Processors with SSE4.2 but without AVX2 have loops of their own; on Windows only `TURBOPAN_SIMD=sse4` turns them on. On ARM64 the plain C++ loops run; those for NEON are experimental, and `TURBOPAN_SIMD=neon` turns them on.
 
 ## Tests
