@@ -1,6 +1,5 @@
 """Moving, growing and weighted windows of tables of many sizes, and dates in
 even steps, each with and without acceleration (parity.py)."""
-import platform
 import sys
 import warnings
 
@@ -8,12 +7,11 @@ import numpy as np
 import pandas as pd
 
 import parity
-from parity import APPROX, EXACT, attempts, main
+from parity import APPROX, EXACT, X86, attempts, main
 
 inputs = []
-# Compilers for ARM round a * b + c once: the last bits of pandas differ there,
-# by more in columns of numbers of all sizes.
-X86 = platform.machine().lower() in ("x86_64", "amd64")
+# Off x86 the last bits of all windows differ, see parity.py, and by more in
+# columns of numbers of all sizes.
 MANY_SIZES = 16_000 if X86 else 0  # rows below which such columns are tried
 
 

@@ -3,6 +3,7 @@ those of pandas, the table stays as it was, and a result shares no memory with
 it. An argument "i/n" picks the seed; the calls are the same in every run.
 With TEST_LAZY=1 the calls find tables whose columns are not made yet."""
 import os
+import platform
 import sys
 import warnings
 from io import StringIO
@@ -19,6 +20,9 @@ if LAZY:
 SEED = int(sys.argv[1].split("/")[0]) if len(sys.argv) > 1 else 0
 TABLES, CALLS = 100, 12
 R = np.random.default_rng(SEED)
+# On ARM pandas rounds a product and a sum once, and near the end of float64
+# only one of the two ways overflows.
+X86 = platform.machine().lower() in ("x86_64", "amd64")
 
 
 def pick(*x):
@@ -321,6 +325,8 @@ for _ in range(TABLES):
         turbopan.uninstall()
         if not t.equals(kept):
             wrong, t = f"the table changed; {wrong}", kept.copy(deep=True)
+        if wrong and not X86 and name in ("cov", "corr", "corr one") and any((x.abs() > 1e300).any() for _, x in kept.select_dtypes("float").items()):
+            continue
         # running totals of nullable numbers change from call to call in pandas
         if wrong and all(agrees(want, run(f, kept, state)) is None for _ in range(5)):
             bad += 1

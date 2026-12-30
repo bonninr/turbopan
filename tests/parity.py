@@ -6,6 +6,8 @@ names the kernels it must reach, so a silent fallback fails the test.
 
 An argument "i/n" runs shard i of n (every n-th case, from case i).
 """
+import platform
+import re
 import sys
 import traceback
 
@@ -17,6 +19,14 @@ import turbopan.pandas as tp
 
 EXACT, APPROX = True, False
 cases = []
+# Compilers for ARM round a * b + c once: there the last bits of the variances
+# of pandas are others, and calls named after them are compared like sums.
+X86 = platform.machine().lower() in ("x86_64", "amd64")
+VARIANCES = re.compile(r"\b(std|var|sem|ddof|cov|corr)\b")
+
+
+def rounded_alike(name):
+    return X86 or type(name) is not str or not VARIANCES.search(name)
 
 
 def case(name, fn, *kernels, exact=EXACT):
@@ -37,7 +47,7 @@ def check(expected, actual, exact):
         assert len(expected) == len(actual)
         for k, (e, a) in enumerate(zip(expected, actual)):
             try:
-                check(e, a, exact)
+                check(e, a, exact and rounded_alike(e[0] if isinstance(e, tuple) and e else None))
             except AssertionError as err:
                 raise AssertionError(f"part {k} ({str(e if isinstance(e, str) else e[0] if isinstance(e, tuple) and e else expected[0])[:80]}): {err}") from None
     elif isinstance(expected, np.ndarray):
@@ -103,7 +113,7 @@ def main(*inputs):
             try:
                 assert type(expected_error) is type(actual_error), (expected_error, actual_error)
                 if expected_error is None:
-                    check(expected, actual, exact)
+                    check(expected, actual, exact and rounded_alike(name))
                 missing = set() if defer else set(native) - used
                 assert not missing, f"not accelerated: {sorted(missing)}, used {sorted(used)}"
             except Exception:
