@@ -323,7 +323,7 @@ inline py::object column_total(const py::array& values, int how, std::int64_t dd
   const auto dtype = values.dtype();
   double out = 0;
   switch (dtype.num()) {
-    case py::detail::npy_api::NPY_LONG_: {
+    case py::detail::npy_api::NPY_INT64_: {
       const auto* v = static_cast<const std::int64_t*>(values.data());
       if (!dtype.attr("isnative").cast<bool>()) return py::none();
       if (how == 0) {
