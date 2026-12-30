@@ -96,7 +96,7 @@ for n in (1, 2, 3, 40, 1000, 70_000):
             calls.append(("same", lambda t=t: t.assign(c0=2.5).corr()))
             calls.append(("infinite", lambda t=t: t.replace(t.iloc[0, 0], np.inf).corr()))
             calls.append(("ranks", lambda t=t: t[:500].corr("spearman")))
-            calls.append(("two", lambda t=t: t["c0"].corr(t["c0"] * 2 + 1)))
+            calls.append(("corr of two", lambda t=t: t["c0"].corr(t["c0"] * 2 + 1)))
             case(f"together {n} {k} {gaps}", lambda calls=calls: attempts(calls), exact=EXACT if n * k < 50_000 else APPROX)
 # several columns at once, among them such that jump, stand still or miss values
 def side_by_side(n, k, gaps):

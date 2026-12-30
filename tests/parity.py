@@ -26,6 +26,8 @@ VARIANCES = re.compile(r"\b(std|var|sem|ddof|cov|corr)\b")
 
 
 def rounded_alike(name):
+    if name == "corr of two" and sys.platform == "darwin":  # by numpy, where Apple's BLAS rounds by places in memory
+        return False
     return X86 or type(name) is not str or not VARIANCES.search(name)
 
 
