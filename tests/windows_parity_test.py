@@ -268,8 +268,8 @@ for n in (1, 40, 3_000, 90_000):
 for n, more in ((1, {}), (3_000, {}), (3_000, {"unit": "ns"}), (3_000, {"start": "1969-12-28 23:17:05", "unit": "s"}), (90_000, {})):
     rows = pd.date_range(**{"start": "2021-01-30 23:52:17", "periods": n, "freq": "47s", **more})
     t = pd.DataFrame({"f": np.random.default_rng(n).normal(size=n), "id": np.arange(n)}, index=rows)
-    calls = []
-    for step in ("D", "7D", "h", "5h", "min", "15min", "90s", "s", "500ms"):
+    calls = [("s", lambda t=t: labelled(t.resample("s").agg({"f": "mean", "id": "max"})))]  # up to 4 million bins: more of them take gigabytes
+    for step in ("D", "7D", "h", "5h", "min", "15min", "90s", "s", "500ms")[: 7 if n > 50_000 else 9]:
         for options in ({}, {"closed": "left"}, {"closed": "right"}, {"label": "right"}, {"closed": "right", "label": "right"}, {"origin": "start"}, {"origin": "epoch"}, {"offset": "3min"}):
             calls.append((f"{step} {options}", lambda t=t, step=step, options=options: labelled(t.resample(step, **options).agg({"f": "mean", "id": "max"}))))
         calls.append((f"{step} ohlc", lambda t=t, step=step: labelled(t["f"].resample(step).ohlc())))
