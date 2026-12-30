@@ -9,7 +9,7 @@ r = np.random.default_rng(12)
 
 
 def texts(n, distinct, gaps=0.1, dtype="str"):
-    words = np.array([f"{'\u00e9' if k % 7 == 3 else 'w'}{k * 7919 % 1009}" + "x" * (k % 23) for k in range(distinct)], dtype=object)
+    words = np.array([("\u00e9" if k % 7 == 3 else "w") + f"{k * 7919 % 1009}" + "x" * (k % 23) for k in range(distinct)], dtype=object)
     column = pd.Series(words[r.integers(0, distinct, n)], dtype=object, name="t")
     return column.where(r.random(n) >= gaps, np.nan).astype(dtype)
 

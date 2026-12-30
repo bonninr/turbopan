@@ -343,7 +343,11 @@ def _replace(texts, pat, repl, n=-1, case=True, flags=0, regex=True):
         return NotImplemented
     between, groups = [""], []
     try:
-        for part in _parser.parse_template(repl, pat if type(pat) is re.Pattern else re.compile(pat, flags)):
+        parts = _parser.parse_template(repl, pat if type(pat) is re.Pattern else re.compile(pat, flags))
+        if type(parts) is tuple:  # before Python 3.12: the groups with their places, and the texts with gaps there
+            groups_at = dict(parts[0])
+            parts = [groups_at.get(k, text) for k, text in enumerate(parts[1])]
+        for part in parts:
             if type(part) is int:
                 groups.append(part)
                 between.append("")
