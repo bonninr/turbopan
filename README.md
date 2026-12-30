@@ -35,7 +35,7 @@ Filters, sorts and merges of tables from 50,000 rows on make each column of thei
 ## What may differ from pandas
 
 - The order of ties under the default, unstable sort: always stable here.
-- The last bits of floating-point sums, and of rolling windows in long columns: another order of addition, the same one on every processor. A sum whose parts cancel out may be a different tiny number instead of zero.
+- The last bits of floating-point sums, and of rolling windows in long columns: another order of addition, the same one on every processor. On ARM64 this goes for moving, growing and weighted windows, variances and correlations of any length, as pandas itself is compiled to round once there. A sum whose parts cancel out may be a different tiny number instead of zero.
 - Warnings of numpy about overflow and invalid values in long columns: some are left out.
 
 ## Speed

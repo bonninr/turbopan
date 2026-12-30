@@ -1,14 +1,24 @@
 """Moving, growing and weighted windows of tables of many sizes, and dates in
 even steps, each with and without acceleration (parity.py)."""
+import platform
 import sys
 import warnings
 
 import numpy as np
 import pandas as pd
 
-from parity import APPROX, EXACT, attempts, case, main
+import parity
+from parity import APPROX, EXACT, attempts, main
 
 inputs = []
+# Compilers for ARM round a * b + c once: the last bits of pandas differ there,
+# by more in columns of numbers of all sizes.
+X86 = platform.machine().lower() in ("x86_64", "amd64")
+MANY_SIZES = 16_000 if X86 else 0  # rows below which such columns are tried
+
+
+def case(name, fn, *kernels, exact=EXACT):
+    parity.case(name, fn, *kernels, exact=exact and X86)
 
 
 def frame(n, seed):
@@ -19,7 +29,7 @@ def frame(n, seed):
         "gaps": np.where(r.random(n) < 0.2, np.nan, x),
         "id": r.integers(-50, 50, n),
         "same": np.where(r.random(n) < 0.8, 3.7, 1.1),
-        "wild": x * 10.0 ** r.integers(-9, 10, n) if n < 16_000 else -x,
+        "wild": x * 10.0 ** r.integers(-9, 10, n) if n < MANY_SIZES else -x,
         "inf": np.where(r.random(n) < 0.05, np.inf, x),
         "zero": r.choice([0.0, -0.0, -1e-300, 1.0], n),
         "gone": np.full(n, np.nan),
@@ -94,7 +104,7 @@ for n in (1, 2, 3, 40, 1000, 70_000):
 def side_by_side(n, k, gaps):
     r = np.random.default_rng(n * k)
     x = r.normal(size=(n, k)).cumsum(axis=0) + 100
-    x[:, k // 2] = np.where(np.arange(n) // 25 % 3 == 1, 7.25, x[:, k // 2] * (10.0 ** r.integers(-12, 12, n) if n < 16_000 else 1))
+    x[:, k // 2] = np.where(np.arange(n) // 25 % 3 == 1, 7.25, x[:, k // 2] * (10.0 ** r.integers(-12, 12, n) if n < MANY_SIZES else 1))
     x[:, 0] = np.where(np.arange(n) % 40 < 25, x[0, 0], -0.0)
     if k > 3:
         x[:, 3] = -np.abs(x[:, 3])
