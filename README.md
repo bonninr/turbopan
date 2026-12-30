@@ -1,17 +1,36 @@
 # turbopan
 
-Runs pandas on all cores. Programs stay as they are: every object remains a real pandas object, and whatever has no kernel here runs in pandas itself.
+[![Wheels](https://github.com/bonninr/turbopan/actions/workflows/wheels.yml/badge.svg)](https://github.com/bonninr/turbopan/actions/workflows/wheels.yml) [![Release](https://img.shields.io/github/v/release/bonninr/turbopan)](https://github.com/bonninr/turbopan/releases) [![BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue)](LICENSE)
+
+turbopan runs pandas on all cores. Programs stay as they are: every object remains a real pandas object, and whatever has no kernel here runs in pandas itself.
+
+| Measured on 12 cores | Against pandas |
+|---|---|
+| 32 whole programs, geometric mean | **4.84x** |
+| the same, first run in a new process | **4.00x** |
+| single operations on 1,000,000 rows, geometric mean | **11.99x** |
+
+Conditions and every single figure are under [Speed](#speed).
+
+## Install
+
+```
+pip install --find-links https://github.com/bonninr/turbopan/releases/expanded_assets/v0.1.0 \
+    turbopan==0.1.0
+```
+
+Wheels for Python 3.11 to 3.15 on Linux (x86-64, ARM64), Windows (x86-64, ARM64) and macOS (Intel, Apple silicon). Needs pandas 3.1. From source, with a C++20 compiler: `pip install git+https://github.com/bonninr/turbopan`.
+
+## Use
 
 ```python
 import turbopan
-turbopan.install()             # same results, faster
+turbopan.install()             # everything after this line is faster
 turbopan.install(fast=True)    # also keeps the text of CSV files in flat buffers until it is read
 turbopan.install(defer=False)  # makes every column at once
 ```
 
 Filters, sorts and merges of tables from 50,000 rows on make each column of their result when it is first used, and chains of arithmetic run in one pass. Columns that nothing reads cost nothing. `defer=False`, or `TURBOPAN_DEFER=0` in the environment, turns this off.
-
-Status: draft for pandas 3.1.
 
 ## What may differ from pandas
 
@@ -24,6 +43,9 @@ Status: draft for pandas 3.1.
 AMD Ryzen 9 3900X, 12 cores, Linux, pandas 3.1.2 and polars 2.2.0.
 
 Chains of operations with `fast=True` against the fastest of three polars modes (eager, lazy, streaming), chosen per chain; 4,000,000 rows, median of 5 rounds (`python bench/bench_chains.py 4000000 5`). A column that is read again gets a packed copy of 1 to 4 bytes per value, so repeated use is faster than the first. Copies larger than the last cache take only the bits that each block of 1024 values needs, where that saves at least a fifth. Threads work on the same part of a column every time, so columns that fit the caches of all cores together stay in them:
+
+<details>
+<summary>14 chains against the fastest polars mode</summary>
 
 | Chain | First use | Repeated use |
 |---|---|---|
@@ -43,7 +65,12 @@ Chains of operations with `fast=True` against the fastest of three polars modes 
 | filter, whole frame | 1.85x | 1.86x |
 | geometric mean | 2.11x | 5.20x |
 
+</details>
+
 Single operations, 1,000,000 rows (`python bench/bench_dropin.py 1000000`):
+
+<details>
+<summary>Single operations against pandas and polars</summary>
 
 | Operation | Against pandas | Against polars |
 |---|---|---|
@@ -89,9 +116,14 @@ Single operations, 1,000,000 rows (`python bench/bench_dropin.py 1000000`):
 | csv strings | 6.37x | 0.47x |
 | geometric mean | 11.99x | 2.82x |
 
+</details>
+
 On an Intel Core i3-3220 (2012: 2 cores, 4 threads, SSE4.2 without AVX2) the same operations reach **5.97x** against pandas and **1.96x** against polars in its build for such processors. Highest against pandas: groupby rank 27.3x, str sort 19.0x. Lowest: `a < b` 0.99x, `a + b` 1.26x, `a * 2.5` 1.36x.
 
 32 whole programs in the shape of well-known tutorials and benchmarks, over made-up data, on the AMD Ryzen 9 3900X with the plain `install()`: the median of 3 rounds after a first one (`python bench/programs.py --rounds 3`), and one run in a new process (`--rounds 1 --first`). All results are identical, or within 1e-9 where sums are added up in another order:
+
+<details>
+<summary>All 32 programs</summary>
 
 | Program | pandas ms | turbopan ms | Faster | First run |
 |---|---|---|---|---|
@@ -129,6 +161,15 @@ On an Intel Core i3-3220 (2012: 2 cores, 4 threads, SSE4.2 without AVX2) the sam
 | `sixty_files`: sixty CSV files read and put together, 120,000 rows | 63.1 | 37.6 | 1.68x | 1.82x |
 | geometric mean | | | **4.84x** | **4.00x** |
 
+</details>
+
+Slower than pandas:
+
+| Case | Speed |
+|---|---|
+| `get_dummies(drop_first=True)` of a small table | 0.90x |
+| nested records to a table, Intel Core i3-3220 | 0.97x |
+
 Small tables take shorter ways through the steps of pandas; the objects, names, types and errors are the same.
 
 ## Limits
@@ -137,7 +178,7 @@ Small tables take shorter ways through the steps of pandas; the objects, names, 
 - Columns are made at once while a program holds an array on the memory of the frame.
 - A table that waits for its columns keeps the tables it comes from in memory until they are made.
 - Text columns stored by pyarrow, which pandas uses when pyarrow is installed, run in pandas.
-- Processors with SSE4.2 but without AVX2 have loops of their own; on Windows only `TURBOPAN_SIMD=sse4` turns them on. The loops for ARM64 (NEON) are untested and off: `TURBOPAN_SIMD=neon` turns them on. Without it, ARM runs the plain C++ loops.
+- Processors with SSE4.2 but without AVX2 have loops of their own; on Windows only `TURBOPAN_SIMD=sse4` turns them on. On ARM64 the plain C++ loops run; those for NEON are experimental, and `TURBOPAN_SIMD=neon` turns them on.
 
 ## Tests
 
@@ -145,3 +186,11 @@ Small tables take shorter ways through the steps of pandas; the objects, names, 
 cmake -S . -B build -G Ninja && cmake --build build && ctest --test-dir build
 python tests/run_all.py      # the installed package against pandas
 ```
+
+Same family: [turbonum](https://github.com/bonninr/turbonum) for numpy, [turbosci](https://github.com/bonninr/turbosci) for scipy, [turbosk](https://github.com/bonninr/turbosk) for scikit-learn.
+
+## Licence
+
+BSD 3-Clause, the licence of pandas itself: see `LICENSE`. `NOTICE` names the works whose formulas and order of operations the code follows, with their licences.
+
+turbopan is an independent project, not affiliated with or endorsed by the pandas project.
