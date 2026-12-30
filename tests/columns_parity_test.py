@@ -151,6 +151,8 @@ parts = pd.Series(pd.to_datetime(rng.integers(-(2**61), 2**61, M)))
 for name, series in {"t": moments, "tn": dates["tn"][:M], "far": far, "days": moments.dt.normalize(), "ns": parts, "s": moments.astype("M8[s]"), "ms": moments.astype("M8[ms]")}.items():
     for format in (*formats.values(), "%j|%A|%a|%p %%", "x", "%H%%", "%-d", "%e", "%Y\u00e9", "%c", "%U"):
         native = () if format in ("%-d", "%e", "%Y\u00e9", "%c", "%U") else ("date_texts",)
+        if sys.platform == "win32" and "%y" in format and series.dt.year.min() < 1900:
+            native = ()
         case(f"strftime {name} {format!a}", lambda series=series, format=format: series.dt.strftime(format), *native)
     case(f"dates to str {name}", lambda series=series: series.astype(str))
     case(f"dates to object str {name}", lambda series=series: series.astype(object).astype(str))

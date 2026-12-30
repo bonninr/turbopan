@@ -12,6 +12,7 @@ MIN_ELEMENTS = 50_000
 ANY = 1
 
 NAT = np.iinfo(np.int64).min
+INT64 = np.dtype(np.int64).char  # "l", but "q" on Windows, where "l" has 32 bits
 
 
 def is_plain(x) -> bool:

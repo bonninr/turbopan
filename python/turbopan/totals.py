@@ -12,7 +12,7 @@ from pandas.core.internals.blocks import new_block
 from pandas.core.internals.managers import BlockManager, SingleBlockManager
 
 from ._core import kernels
-from .arrays import MIN_ELEMENTS
+from .arrays import INT64, MIN_ELEMENTS
 from .build import frame_of, series_of
 from .groups import is_numbers, plain
 
@@ -141,7 +141,7 @@ def median(values, *, axis=None, skipna=True, mask=None):
     """nanmedian of a column, or of each row of a block."""
     if skipna is not True or mask is not None or not is_numbers(values) or not 0 < values.size < MIN_ELEMENTS:
         return NotImplemented
-    if values.dtype.char == "l":
+    if values.dtype.char == INT64:
         values = values.astype(np.float64)
     if values.ndim == 1 and axis in (None, 0):
         result, count = kernels.nanmedian(np.ascontiguousarray(values))

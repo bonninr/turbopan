@@ -16,7 +16,7 @@ from pandas.core.computation import expressions
 from pandas.core.internals.managers import BlockManager
 
 from ._core import kernels
-from .arrays import MIN_ELEMENTS, NAT
+from .arrays import INT64, MIN_ELEMENTS, NAT
 from .build import frame_like, series_of
 from .groups import is_numbers, plain
 
@@ -257,7 +257,7 @@ def astype(self, dtype, copy=no_default, errors="raise"):
     results = []
     for block in manager.blocks:
         values = block.values
-        if type(values) is not np.ndarray or values.dtype.char not in "?dl" or not values.dtype.isnative or values.dtype == to:
+        if type(values) is not np.ndarray or values.dtype.char not in "?d" + INT64 or not values.dtype.isnative or values.dtype == to:
             return NotImplemented  # pandas shares the memory of what stays
         if to is _INT and values.dtype.char == "d":
             made = kernels.float_to_int(values) if values.size and values.flags.forc else None

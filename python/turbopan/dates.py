@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import functools
 import re
+import sys
 import threading
 from _strptime import LocaleTime
 
@@ -409,6 +410,9 @@ def maybe_cache(arg, format, cache, convert_listlike, unit=None):
 # ---------------------------------------------------------------------------
 # Texts from dates
 # ---------------------------------------------------------------------------
+_1900 = -2_208_988_800  # the seconds from 1970 to 1900
+
+
 @functools.lru_cache(maxsize=64)
 def _written_parts(format):
     """The format for date_texts, or None if it has other fields than those."""
@@ -448,7 +452,10 @@ def format_dates(self, *, na_rep="NaT", date_format=None, **kwargs):
     parts = _written_parts(date_format)
     if parts is None:
         return NotImplemented
-    found = kernels.date_texts(np.ascontiguousarray(self.asi8), _TICKS[self.unit], parts, na_rep)
+    values, ticks = np.ascontiguousarray(self.asi8), _TICKS[self.unit]
+    if sys.platform == "win32" and any(field == "y" for field, _ in parts) and ((values < _1900 * ticks) & (values != NAT)).any():
+        return NotImplemented  # Python refuses these there, and pandas writes the whole moment
+    found = kernels.date_texts(values, ticks, parts, na_rep)
     return NotImplemented if found is None else found
 
 

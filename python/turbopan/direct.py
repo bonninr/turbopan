@@ -24,7 +24,7 @@ from pandas.io.formats.format import format_percentiles
 
 from . import margins as tables
 from ._core import kernels
-from .arrays import MIN_ELEMENTS
+from .arrays import INT64, MIN_ELEMENTS
 from .build import frame_of, index_of, index_of_names, series_of
 from .groups import _PICKS, _SUMS, groups_of, is_numbers, plain
 
@@ -281,7 +281,7 @@ def mode(self, dropna=True):
     if type(self) is not pd.Series or dropna is not True or not plain(self):
         return NotImplemented
     values = self._values
-    if type(values) is np.ndarray and values.dtype.char not in "dl":
+    if type(values) is np.ndarray and values.dtype.char not in "d" + INT64:
         return NotImplemented
     found = groups_of(values)
     if found is None or not len(found[1]):
@@ -302,7 +302,7 @@ def get_dummies(data, prefix=None, prefix_sep="_", dummy_na=False, columns=None,
         if dtype not in (bool, int, float) and not isinstance(dtype, np.dtype):
             return NotImplemented
         kind = np.dtype(dtype)
-        if kind.char not in "?dlfibhBHIL":
+        if kind.char not in "?dlqfibhBHILQ":
             return NotImplemented
     if type(data) is pd.Series and plain(data):
         if prefix is not None and type(prefix) is not str:
@@ -375,7 +375,7 @@ def _as_floats(index):
     if type(index) is not pd.Index or not is_numbers(index._data):
         return None
     values = index._data
-    if values.dtype.char == "l":
+    if values.dtype.char == INT64:
         if values.size and (values.min() < -_EXACT or values.max() > _EXACT):
             return None
         return values.astype(np.float64)

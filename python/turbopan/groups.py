@@ -25,7 +25,7 @@ from pandas.core.reshape.concat import _make_concat_multiindex
 
 from . import dates
 from ._core import kernels
-from .arrays import MIN_ELEMENTS, NAT, factorize_objects
+from .arrays import INT64, MIN_ELEMENTS, NAT, factorize_objects
 from .build import frame_like, frame_of_columns, index_of, index_of_names, series_of
 
 _HOWS = frozenset(["sum", "mean", "min", "max", "median", "std", "var", "first", "last", "prod"])
@@ -42,7 +42,7 @@ def plain(x) -> bool:
 
 def is_numbers(values) -> bool:
     """float64 or int64 in the order of bytes of this machine."""
-    return type(values) is np.ndarray and values.dtype.char in "dl" and values.dtype.isnative
+    return type(values) is np.ndarray and values.dtype.char in "d" + INT64 and values.dtype.isnative
 
 
 def groups_of(values, sort=True):
@@ -55,7 +55,7 @@ def groups_of(values, sort=True):
     if type(values) is not np.ndarray or not values.size or not values.dtype.isnative:
         return None
     wide = values.dtype
-    if wide.char not in "dl":
+    if wide.char not in "d" + INT64:
         if wide.kind not in "iuf" or wide.itemsize > 4 or values.ndim != 1:
             return None
         values = values.astype(np.float64 if wide.kind == "f" else np.int64)
@@ -243,7 +243,7 @@ def shift(self, periods=1, freq=None, fill_value=no_default, suffix=None):
     source = np.ascontiguousarray(values._ndarray if times else values)
     if not source.dtype.isnative:
         return NotImplemented
-    found = kernels.shift_runs(np.ascontiguousarray(ids), source.view(np.int64), periods, source.dtype.char == "l", _NAT_BITS if times else _NAN_BITS)
+    found = kernels.shift_runs(np.ascontiguousarray(ids), source.view(np.int64), periods, source.dtype.char == INT64, _NAT_BITS if times else _NAN_BITS)
     if found is None:
         return NotImplemented
     found = values._from_backing_data(found.view(source.dtype)) if times else found.view(np.float64)

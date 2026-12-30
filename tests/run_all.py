@@ -1,5 +1,5 @@
 """Runs the Python tests against the installed package, up to eight at a
-time (each takes about 1 GB)."""
+time (each takes about 1 GB). An argument "i/n" runs every n-th, from i."""
 import os
 import subprocess
 import sys
@@ -20,6 +20,9 @@ JOBS += [("csv_parity_test.py", {})]
 JOBS += [("random_calls_test.py", {}, f"{i}/4") for i in range(4)]
 JOBS += [("random_calls_test.py", env, f"{i}/4") for env in ({"TURBOPAN_DEFER": "0"}, {"TEST_LAZY": "1"}) for i in range(4)]
 JOBS += [("columns_parity_test.py", env) for env in ({}, {"TURBOPAN_THREADS": "2"})]
+if len(sys.argv) > 1:
+    first, step = map(int, sys.argv[1].split("/"))
+    JOBS = JOBS[first::step]
 
 
 def run(job):

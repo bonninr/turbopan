@@ -16,6 +16,7 @@ from pandas.core.internals.managers import SingleBlockManager
 
 from . import text
 from ._core import kernels
+from .arrays import INT64
 from .fast_strings import FastStringArray
 from .groups import plain
 
@@ -140,7 +141,7 @@ def apply_rows(self):
 def cast_result(self, values):
     """What a function or a dict made of a column of texts: numbers need no look
     at each of them."""
-    if type(self) is pd.arrays.StringArray and type(values) is np.ndarray and values.dtype.char in "dl?" and len(values) and values.ndim == 1:
+    if type(self) is pd.arrays.StringArray and type(values) is np.ndarray and values.dtype.char in "d?" + INT64 and len(values) and values.ndim == 1:
         return values
     return NotImplemented
 
@@ -161,7 +162,7 @@ def map_texts(self, mapper, na_action=None):
     if found is None or not found[2] or found[0].tolist() != list(range(len(keys))):
         return NotImplemented
     places = found[1]
-    if type(values) is np.ndarray and values.dtype.char not in ("dl" if found[3] else "dl?"):
+    if type(values) is np.ndarray and values.dtype.char not in ("d" if found[3] else "d?") + INT64:
         return NotImplemented
     return algorithms.take_nd(values, places)
 
